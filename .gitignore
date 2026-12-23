@@ -1,0 +1,12 @@
+# build outputs
+build/
+/emu/ch32emu
+/emu/out/
+/fw/term/sim/
+__pycache__/
+
+# reference checkouts (tools/fetch-refs.sh), local notes and backups
+/refs/
+/build-check/
+/backup/
+/picorvd-hosttest/

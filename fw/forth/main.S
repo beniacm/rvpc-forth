@@ -1,0 +1,127 @@
+/*
+ * main.S - RVPC eForth: top-level file
+ *
+ * A Forth for the Olimex RVPC (WCH CH32V003J4M6: RV32EC, 48 MHz, 16 KB
+ * flash, 2 KB RAM) on the board's own console: PS/2 keyboard and VGA text
+ * screen.  It is made of two parts, assembled as ONE unit in the order
+ * below (so that calls between them get short encodings, and so that the
+ * pixel code stays below address 0x800, which the line interrupt needs):
+ *
+ *   ../term/   the console drivers, included unchanged:
+ *              startup.S (vector table, reset, clock, hardware setup),
+ *              video.S, kbd.S, term.S, font.inc, with rvpc.inc
+ *   forth.S    the Forth kernel: RV003eForth by Wolfgang Strauss, changed
+ *              to use these drivers and to compile new words into RAM
+ *              (the list of changes is at the top of that file)
+ *
+ * Copyright (C) 2026 the rvpc-forth authors
+ * forth.S: Copyright (C) 2026 Wolfgang Strauss (wost), based on
+ *   MSP430eForth by Dr. Chen-Hanson Ting; see that file.
+ * Drivers: parts derived from the RVPC project, https://github.com/OLIMEX/RVPC,
+ *   Copyright (c) 2024 Olimex Ltd, Copyright (c) 2024 Curtis Whitley;
+ *   see the files in ../term.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * ----------------------------------------------------------------------
+ * MEMORY MAP
+ *
+ * The numbers are those of the default build (31 columns, looped pixel
+ * routine); "make sizes" prints them for the build at hand, taken from
+ * the symbols.  Where the 23-column build differs it is noted.
+ *
+ * RAM, 0x20000000 .. 0x20000800 (2048 bytes)
+ *
+ *   address  size  what
+ *   -------  ----  ------------------------------------------------------
+ *   0x000     868  driver block (rvpc.inc): 2 line buffers, variables,
+ *                  keyboard ring, 31 x 18 screen.      (23 columns: 660)
+ *   0x364      64  user area: 16 cells ('BOOT BASE tmp #TIB >IN HLD 'EVAL
+ *                  CONTEXT CP DP LAST, C, accumulator, FCP FLAST FDP, 1
+ *                  free).  (The video interrupt reads 32 bytes behind the
+ *                  screen without using them: these.)
+ *   0x3A4      80  terminal input buffer (TIB)
+ *   0x3F4     512  RAM dictionary: new words, until SAVE or EMPTY.
+ *                                                      (23 columns: 704)
+ *   0x5F4      32  relocation map: 1 bit per 16-bit cell of the RAM
+ *                  dictionary                          (23 columns: 44)
+ *   0x614     156  variable space (VARIABLE, CREATE, ALLOT), growing up
+ *                  from DP.  The 36 bytes above HERE are scratch (TOKEN
+ *                  puts the word it parsed there, number output is built
+ *                  downwards from PAD = HERE + 36), so 120 bytes can be
+ *                  allotted.                           (23 columns: 160)
+ *   0x6B0     112  data stack, 28 cells, growing down from 0x720.  (The
+ *                  top of stack is in a register.)
+ *   0x720     224  return stack, growing down from 0x800: 32 cells for
+ *                  Forth, and 2 x 48 bytes for the frames that the CPU
+ *                  pushes when an interrupt is taken (the drivers never
+ *                  nest interrupts, so one frame is in use at most).
+ *
+ *   No stack is checked for overflow.  The return stack runs into the
+ *   data stack, the data stack into the scratch area and the variables.
+ *
+ * Flash, 0x0000 .. 0x4000 (16384 bytes; programmed through 0x08000000)
+ *
+ *   0x0000  vector table (39 entries), reset code, clock and hardware
+ *           setup, video, keyboard, terminal               2470 bytes
+ *           font, 96 characters                             768 bytes
+ *           Forth kernel, padded to a multiple of 64       see "make sizes"
+ *   CTOP    saved words: a chain of blocks, each written by one SAVE
+ *           (8 bytes of header and the words) or by APP! (8 bytes).  See
+ *           "The dictionary in flash" in forth.S.
+ *   0x4000  end
+ *
+ * Registers (see forth.S): x3 = NEXT, x4 = DOLST, x5 = DOCON, x7 =
+ * RAM_end, x8 = top of stack, x9 = data stack pointer, x10 = ip, x11..x15
+ * scratch, sp = return stack; x6 is scratch (ip waits there during calls
+ * to the drivers).  The interrupt handlers of the drivers use only what
+ * the CPU saves for them (x1, x5-x7, x10-x15).
+ * ----------------------------------------------------------------------
+ */
+
+#include "rvpc.inc"
+
+    .option norelax
+
+    .globl vectors, vid_line_isr, vid_pixels, vid_pixels_end, font, font_end
+    .globl image_end, vid_sled, DRV_RAM_BASE, DRV_RAM_END, DRV_RAM_SIZE
+    .globl clock_init, drv_init, video_on, video_off, kbd_poll, kbd_key
+    .globl term_emit, term_cls, term_at, kbd_isr, vid_frame_isr, main
+    .globl CTOP
+
+    .text
+
+address0:                       /* address 0: the macro t(x) of forth.S needs it */
+
+/* module boundaries for the size report (tools/sizes.sh) */
+_m0_startup:
+#include "startup.S"
+    .balign 2
+_m1_video:
+#include "video.S"
+    .balign 2
+_m2_keyboard:
+#include "kbd.S"
+    .balign 2
+_m3_terminal:
+#include "term.S"
+    .balign 2
+_m4_font:
+font:
+    .include "font.inc"
+font_end:
+    .balign 2
+_m5_forth:
+#include "forth.S"
+_m6_end:
+image_end:
