@@ -11,12 +11,11 @@ Wolfgang Strauß, with new console drivers and a changed dictionary.
 
 ## Status
 
-**Developed and tested in the simulator in `emu/`; not yet confirmed on real
-hardware.** The image has been written to a real RVPC and read back
-correctly, but whether a monitor accepts the picture and whether the keyboard
-works on the board is still open. Cycle timing in the simulator is a model,
-not a measurement. Expect to adjust the timing constants in
-`fw/term/rvpc.inc`.
+**Runs on a real RVPC** (default 31-column build, VGA monitor and PS/2
+keyboard). Everything else was developed and tested in the simulator in
+`emu/`: the other three builds have not been tried on hardware, and cycle
+timing in the simulator is a model, not a measurement. If a monitor does not
+accept the picture, the timing constants are in `fw/term/rvpc.inc`.
 
 ## What you get
 
