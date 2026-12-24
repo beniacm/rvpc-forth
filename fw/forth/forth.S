@@ -89,9 +89,17 @@
 #     never do: tokens are kernel addresses).  WORDS and SEE share the
 #     paging; Esc in a listing now returns to the interpreter the way
 #     an error does.
-#   - Graphics characters: EMIT shows the codes 128..191 as the 64 shapes
-#     of ../term/gfx.inc (blocks, lines, shades, ...); 192..255 are
-#     ignored.  TYPE, ." and the keyboard stay ASCII.
+#   - Graphics characters: EMIT shows the codes 128..159: the 16 quarter
+#     blocks of ../term/gfx.inc and 16 characters of the user; 160..255
+#     are ignored.  127 is an arrow down (the mark of a listing that
+#     waits).  TYPE, ." and the keyboard stay ASCII.
+#   - New: GLYPH! ( r0 .. r7 c -- ) gives a user's character, 144..159,
+#     its shape, 8 rows of 8 pixels, in flash; GLYPH@ ( c -- r0 .. r7 )
+#     reads the shape of any character.  For that the table of the shapes
+#     is part of this file now, near its end, and begins on a flash page:
+#     the user's characters are the last two pages of it, erased in the
+#     image.  I! and IERASE take these two pages too; FACTORY-RESET
+#     erases them, EMPTY, SAVE and the markers leave them alone.
 #   - New: BEEP ( hz ms -- ), a tone on the buzzer that plays while the
 #     program goes on (../term/snd.S: an interrupt of the SysTick compare
 #     register; the counter itself runs on untouched, MS reads it).
@@ -143,6 +151,12 @@
 #     shows nothing for them.  ACCEPT no longer makes a blank of a key
 #     that is neither a printable character nor Enter nor Backspace: it
 #     takes no notice of it (Tab, Esc, function and cursor keys).
+#   - New: the flash says what program it holds, for a programmer that
+#     reads it back.  The kernel ends with the mark "RVF1".  Behind it
+#     come 16 bytes for a name, which TITLE name writes (once;
+#     FACTORY-RESET erases it with the saved words), and behind the name
+#     the chain of saved blocks, 16 bytes later than before.  The number
+#     of blocks is the version.  See "The dictionary in flash".
 #
 #  The full memory map is described in main.S.
 #
@@ -207,6 +221,13 @@
 
 .equ RAM_start,    0x20000000
 .equ RAM_end,      0x20000800   #  2KB RAM   (2048 bytes)
+
+.equ NAME_LEN,     16           # the name of the program, at CTOP (TITLE)
+#define FTOP (CTOP + NAME_LEN)  // the first block of saved words
+
+.equ GTAIL,        128          # from the end of the character shapes to
+                                # CTOP: the last words of the kernel, two
+                                # flash pages (link.ld checks the number)
 
 
 # ----------------------
@@ -2584,7 +2605,8 @@ QUIT1:
 #
 #  Two subroutines (called with "jal", return in ra) do all the flash
 #  work.  They refuse addresses outside the user part of the flash
-#  (CTOP .. Flash_end), so the kernel cannot be damaged from Forth.
+#  (CTOP .. Flash_end) and the two pages of the user's characters (UGLYPH,
+#  see GLYPH!), so the kernel cannot be damaged from Forth.
 #  Both wait for the flash controller, about 3 ms.
 
 
@@ -2595,10 +2617,8 @@ flash_prog16:
     srli aa, aa, 16
     andi bb, yy, 1
     bnez bb, flash_ret          # reason: halfwords can only be written at even addr.
-    la   bb, CTOP
-    bltu yy, bb, flash_ret      # reason: destination is in the kernel
-    li   bb, Flash_end
-    bgeu yy, bb, flash_ret      # reason: destination is outside of Flash
+    jal  t1, flash_user         # reason: destination is in the kernel or
+                                #         outside of Flash
     lhu  bb, 0(yy)
     li   cc, 0xffff
     bne  bb, cc, flash_ret      # reason: destination is not erased
@@ -2625,10 +2645,7 @@ flash_ret:
 flash_erase64:
     andi bb, yy, 63
     bnez bb, flash_ret          # reason: a page always starts at a multiple of 64
-    la   bb, CTOP
-    bltu yy, bb, flash_ret      # reason: page is in the kernel
-    li   bb, Flash_end
-    bgeu yy, bb, flash_ret      # reason: page address is outside of Flash
+    jal  t1, flash_user         # reason: page is in the kernel or outside of Flash
     jal  t1, flash_unlock
     li   cc, FLASH_KEY1         # Unlock Fast Programming Mode
     sw   cc, FLASH_MODEKEYR(bb)
@@ -2642,6 +2659,26 @@ flash_erase64:
     addi cc, cc, 0x40           # bit6: STRT
     sw   cc, FLASH_CTLR(bb)
     j    flash_finish
+
+    # May the flash at yy be written?  Returns (through t1) if it is in
+    # the user part, CTOP .. Flash_end, or in the two pages of the user's
+    # characters, which lie GTAIL bytes below CTOP.  If not, it ends the
+    # routine that asked (ret).                     clobbers: bb
+flash_user:
+    la   bb, CTOP
+    bltu yy, bb, flash_user2
+    li   bb, Flash_end
+    bgeu yy, bb, flash_ret
+flash_user1:
+    jr   t1
+flash_user2:
+#if TERM_GFX
+    sub  bb, bb, yy             # so far below CTOP: 1 ..
+    addi bb, bb, -(GTAIL + 1)
+    sltiu bb, bb, 8 * TERM_USR_N
+    bnez bb, flash_user1
+#endif
+    ret
 
     # out: bb = FLASH_BASE, flash unlocked     clobbers: cc; returns through t1
 flash_unlock:
@@ -2709,6 +2746,154 @@ IWRITE2:
     .byte t(DONXT), t(IWRITE1)
     .byte t(DDROP)
     .byte t(EXIT)
+
+
+###
+###  The user's characters: GLYPH! GLYPH@
+###
+#
+#  The shapes of all characters are one table in flash, 8 bytes for each
+#  code from 32 on, which the line interrupt of the drivers reads: the
+#  ASCII font, an arrow down as 127, the 16 quarter blocks 128..143, and
+#  16 characters of the user, 144..159.  The table is near the end of this
+#  file ("The character shapes").  The user's part, UGLYPH, is two flash
+#  pages with nothing else in them, erased in the image: GLYPH! writes a
+#  character there.
+#
+#  A byte of the table is a row of 8 pixels, the leftmost in bit 0.  The
+#  two words have the leftmost pixel in bit 7, so that a row typed in
+#  binary reads like the picture; rev8 turns the bits round.
+#
+#  GLYPH! works on a copy of the character's page in RAM.  It needs no
+#  buffer of its own for that: the screen is off while it works (as for
+#  SAVE), and then nobody uses the line buffers of the video driver.  The
+#  first 64 bytes of them hold the copy.
+
+#if TERM_GFX
+#define UGLYPH (font_end - 8 * TERM_USR_N)
+
+    # in:  aa = a row of 8 pixels (more bits are ignored)
+    # out: bb = the 8 bits in reverse order, and bit 8 set
+    # clobbers: aa cc
+rev8:
+    li   bb, 1
+rev8a:
+    slli bb, bb, 1
+    andi cc, aa, 1
+    or   bb, bb, cc
+    srli aa, aa, 1
+    srli cc, bb, 8              # the 1 from the start, after 8 turns
+    beqz cc, rev8a
+    ret
+
+    # in:  tos = a character code, bb = minus the number of codes that
+    #      are allowed; the last one of them is always 159
+    # out: tos = the address of its 8 bytes in the table.  For another
+    #      code it does not return: error.          clobbers: bb
+glyph_addr:
+    addi tos, tos, -(0x80 + TERM_GFX_N + TERM_USR_N)
+    bltu tos, bb, glyph_err
+    slli tos, tos, 3
+    la   bb, font_end
+    add  tos, tos, bb
+    ret
+glyph_err:
+    jal  ip, NEXT_              # go on as a colon list, never to return
+    .byte t(TRUE), t(ABORQ)
+    .byte 7
+    .ascii " glyph?"
+    .balign 2, 0
+
+
+    # GLYPH@ ( c -- r0 r1 r2 r3 r4 r5 r6 r7 )
+    # The shape of character c, 32..159: its 8 rows, the top one first.
+    # In a row bit 7 (128) is the leftmost pixel.
+    Head NOFLAGS, "GLYPH@"
+GLYPHAT:
+    li   bb, -(96 + TERM_GFX_N + TERM_USR_N)
+    jal  glyph_addr
+    mv   xx, tos
+    j    GLYPHAT2
+GLYPHAT1:
+    pushs
+GLYPHAT2:
+    lbu  aa, 0(xx)
+    addi xx, xx, 1
+    jal  rev8
+    andi tos, bb, 0xff
+    andi aa, xx, 7
+    bnez aa, GLYPHAT1
+    INEXT
+
+
+    # GLYPH! ( r0 r1 r2 r3 r4 r5 r6 r7 c -- )
+    # Give character c, 144..159, a shape: 8 rows, the top one first.  In
+    # a row bit 7 (128) is the leftmost pixel; bits above bit 7 are
+    # ignored.  The shape is written to flash at once, and stays until
+    # the character gets another one or FACTORY-RESET erases it.
+    # A place that is still erased is programmed as it is.  For a
+    # character that has a shape already the page of 64 bytes is erased
+    # and written again, with the other 7 characters in it as they were
+    # (a power failure at that moment can cost these 8 characters, no
+    # more).  The same shape again writes nothing.
+    # (With fewer than 8 rows on the stack the character gets a shape of
+    # what lies beyond the stack; the interpreter then says "underflow".)
+    Head NOFLAGS, "GLYPH!"
+GLYPHST:
+    li   bb, -TERM_USR_N
+    jal  glyph_addr             # ( r0 .. r7 a )
+    INEST
+    .byte t(VOFF), t(TOR)       # a clean black screen meanwhile
+    .byte t(GPAGE), t(IWRITE)   # (I! leaves a cell alone that is not erased
+    .byte t(RFROM), t(VREST)    # or that is to stay erased)
+    .byte t(EXIT)
+
+    # gpage ( r0 .. r7 a -- src dest 64 )
+    # Make the new contents of the page of the character at a: a copy of
+    # the page at src, in the line buffers, with the 8 rows in it.  Erase
+    # the page at dest if it must be: the character changes and its place
+    # is not blank.
+GPAGE:
+    andi yy, tos, -64                   # the page
+    addi cc, rambase, RAMOFF(vid_line)  # its copy
+GPAGE1:
+    lw   aa, 0(yy)
+    sw   aa, 0(cc)
+    addi yy, yy, 4
+    addi cc, cc, 4
+    andi aa, yy, 63
+    bnez aa, GPAGE1
+    andi yy, tos, 63
+    add  yy, yy, rambase        # yy + RAMOFF(vid_line): the character in the copy
+    li   xx, 0                  # collects the differences
+GPAGE2:
+    lw   aa, 0(stack)           # r7 comes first and is the last byte
+    addi stack, stack, 4
+    jal  rev8
+    lbu  aa, RAMOFF(vid_line) + 7(yy)
+    sb   bb, RAMOFF(vid_line) + 7(yy)
+    sub  aa, aa, bb
+    or   xx, xx, aa
+    addi yy, yy, -1
+    andi aa, yy, 7
+    bnez aa, GPAGE2
+    addi stack, stack, -8
+    addi aa, rambase, RAMOFF(vid_line)
+    sw   aa, 4(stack)           # src
+    andi yy, tos, -64
+    sw   yy, 0(stack)           # dest
+    lw   aa, 0(tos)             # the 8 bytes of the character in flash
+    lw   bb, 4(tos)
+    li   tos, 64
+    slli xx, xx, 24             # (the bit that rev8 sets above the 8 is gone)
+    beqz xx, GPAGE3             # nothing changes
+    and  aa, aa, bb
+    addi aa, aa, 1
+    beqz aa, GPAGE3             # all 0xFF: blank
+    jal  flash_erase64
+GPAGE3:
+    INEXT
+#endif
 
 
 ###
@@ -3683,7 +3868,9 @@ NCOUNT:
 
     # nl ( -- )    nl0 ( -- )
     # New line for the listings (WORDS, SEE).  When a screen is full it
-    # waits for a key; Esc ends the listing and returns to the interpreter.
+    # waits for a key, with an arrow down (character 127) in the first
+    # column of the bottom row as the sign that there is more; Esc ends
+    # the listing and returns to the interpreter.
     # TEMP counts the lines since the last stop.
 NL0:
     INEST
@@ -3697,7 +3884,11 @@ NL:
     .byte t(EXIT)
 NL1:
     .byte t(DOLIT), l(1), t(TEMP), t(STORE)
-    .byte t(KEY), t(DOLIT), l(27), t(XORR), t(QBRAN), t(NL2)
+    .byte t(DOLIT), l(127), t(EMIT)             # an arrow down: there is more
+    .byte t(KEY)
+    .byte t(DOLIT), l(CRR), t(DUP), t(EMIT)     # take the arrow away again
+    .byte t(SPACE), t(EMIT)
+    .byte t(DOLIT), l(27), t(XORR), t(QBRAN), t(NL2)
     .byte t(EXIT)
 NL2:
     .byte t(SPSTO), t(QUIT)
@@ -4098,7 +4289,7 @@ WEND:
     addi tos, yy, -2
 1:  srli aa, bb, 29
     bnez aa, 3f                 # a word in RAM
-    la   xx, CTOP
+    la   xx, FTOP
 2:  jal  blk_next               # the end of this block:
     mv   xx, yy
     bgeu bb, yy, 2b             #   the word is behind it
@@ -4266,8 +4457,20 @@ HI_MESSAGE2:
 ###
 #
 #  The flash from CTOP (the end of the kernel, a multiple of 64) to
-#  Flash_end holds a chain of blocks.  Each SAVE and each APP! appends one,
-#  into erased flash, without erasing anything:
+#  Flash_end belongs to the user.  It begins with the name of the program:
+#
+#     CTOP-4   "RVF1", the last 4 bytes of the kernel
+#     CTOP     the name: 1 to 16 characters ($21 .. $7E), the rest $FF;
+#              all $FF: no name.  TITLE writes it.
+#     CTOP+16  (FTOP) the first block
+#
+#  A programmer that reads the flash finds CTOP by the mark, and so the
+#  name; the number of blocks that count is the version of the program
+#  (every SAVE and APP! makes it one more).  tools/imageid.py does that
+#  for an image file.
+#
+#  From FTOP on the flash holds a chain of blocks.  Each SAVE and each
+#  APP! appends one, into erased flash, without erasing anything:
 #
 #     +0  next   address of the next block (= the end of this one)
 #     +2  last   name address of the newest saved word
@@ -4288,7 +4491,9 @@ HI_MESSAGE2:
 #  be.  It says that the rest of this page is not used and that the chain
 #  goes on at the next page.
 #   - MARKER seals, unless the flash is used up to a page boundary: its
-#     block then begins a page, and forgetting it is erasing pages.
+#     block then begins a page, and forgetting it is erasing pages.  (So
+#     the block of a marker is never in the page of the name: a marker
+#     that is the first thing saved gives up the 48 bytes behind the name.)
 #   - If a SAVE was cut short by a reset or a power failure, flash behind
 #     the last block is not blank.  COLD then cleans up (TRIM): it erases
 #     the pages behind the one where the last block ends and, if that one
@@ -4299,7 +4504,7 @@ HI_MESSAGE2:
     # Walk the blocks in flash.  Sets FCP, FLAST, FDP and 'BOOT.
     # Head NOFLAGS, "FSCAN"
 FSCAN:
-    la   xx, CTOP                       # the first block
+    la   xx, FTOP                       # the first block
     la   aa, KLAST                      # the state without any block
     addi bb, rambase, RAMOFF(DPP)
     la   cc, HI
@@ -4537,7 +4742,7 @@ DOMARK:
     .byte t(DUP), t(DOLIT), l(29), t(RSHIFT), t(QBRAN), t(DOMARK1)
     .byte t(DROP), t(EXIT)                      # it was in RAM: that was all
 DOMARK1:
-    .byte t(TOR), t(DOLIT), t(CTOP)             # find its block
+    .byte t(TOR), t(DOLIT), t(FTOP)             # find its block
 DOMARK2:
     .byte t(DUP), t(BNEXT), t(DUP), t(RAT), t(GREAT), t(QBRAN), t(DOMARK3)
     .byte t(RFROM), t(DDROP)
@@ -4546,6 +4751,36 @@ DOMARK2:
     .byte t(DOTOK), t(QUIT)                     # (the caller may be gone)
 DOMARK3:
     .byte t(SWAP), t(DROP), t(BRAN), t(DOMARK2)
+
+
+    # TITLE ( -- ; <string> )
+    # Give the program in flash its name: the next word of the input, cut
+    # to 16 characters, is written into the name field at CTOP.  That can
+    # be done once: if there is a name, TITLE shows it and writes nothing
+    # (only FACTORY-RESET takes a name away).  Without a word behind it,
+    # and without a name in flash, TITLE does nothing.
+    # (The name is laid out at an aligned place above HERE, with $FF
+    # around it, and written as 8 cells; I! skips those that stay $FFFF.
+    # Shown are all 16 bytes of the field: EMIT ignores $FF, as long as
+    # the drivers have the graphics characters, TERM_GFX.)
+    Head NOFLAGS, "TITLE"
+TITLE:
+    INEST
+    .byte t(DOLIT), t(CTOP), t(DUP), t(AT), t(ONEP), t(QBRAN), t(TITLE2)
+    .byte t(SPACE), t(DOLIT), l(NAME_LEN-1), t(TOR)   # there is one: show it
+TITLE1:
+    .byte t(COUNT), t(EMIT), t(DONXT), t(TITLE1)
+    .byte t(ABORQ)
+    .byte 7
+    .ascii " is set"
+TITLE2:
+    .byte t(BLANK), t(PARSE), t(DOLIT), l(NAME_LEN), t(MIN)   # ( ctop b u )
+    .byte t(HERE), t(ALIGNED), t(DUP), t(TOR)
+    .byte t(DOLIT), l(NAME_LEN), t(TRUE), t(FILL)
+    .byte t(RAT), t(SWAP), t(CMOVE)                   # ( ctop )
+    .byte t(VOFF), t(SWAP), t(RFROM), t(SWAP)         # ( f a ctop )
+    .byte t(DOLIT), l(NAME_LEN), t(IWRITE), t(VREST)
+    .byte t(EXIT)
 
 
 ###
@@ -4768,12 +5003,19 @@ FALSE:
 
 
     # factory-reset ( -- )
-    # restore eForth to its delivery state: erase all saved words (only
-    # the flash pages that are not blank) and start again.
+    # restore eForth to its delivery state: erase all saved words, the
+    # name of the program and the user's characters (only the flash pages
+    # that are not blank) and start again.
+    # (TRIM goes through all pages from UGLYPH on.  Those between the
+    # user's characters and CTOP are the kernel's: IERASE refuses them.)
     Head NOFLAGS, "FACTORY-RESET"
 FACTORYRESET:
     INEST
+#if TERM_GFX
+    .byte t(DOLIT), t(UGLYPH), t(TRIM)
+#else
     .byte t(DOLIT), t(CTOP), t(TRIM)
+#endif
     .byte t(SOFTRESET)
     # this point is never reached
 
@@ -4817,6 +5059,29 @@ SLASH:
     INEST
     .byte t(SLMOD), t(SWAP), t(DROP)
     .byte t(EXIT)
+
+
+###
+###  The character shapes
+###
+#
+#  The table of the drivers (../term: font.inc, gfx.inc), 8 bytes for each
+#  character code from 32 on.  It stands here, and not with the drivers,
+#  because its last 128 bytes, the 16 characters of the user (UGLYPH), are
+#  written by GLYPH!: they must be two flash pages of their own.  The 112
+#  characters before them are 14 pages, so the table begins a page.  The
+#  kernel has to be padded to a page somewhere; here that costs nothing
+#  more.  What follows the table is exactly the two pages that end with
+#  the mark at CTOP: the last two words of the kernel.
+
+KFONT:
+    .skip (-(KFONT - address0)) & 63, 0xff
+font:
+    .include "font.inc"         # codes 0x20..0x7F
+#if TERM_GFX
+    .include "gfx.inc"          # codes 0x80..0x9F: must follow font.inc
+#endif
+font_end:
 
 
     # MOD ( n1 n2 -- rem )
@@ -4872,5 +5137,9 @@ COLD4:
     .equ KLAST, 9b
 
 KEND:                    # (for the size reports: the end before the padding)
-    .balign 64, 0xff     # the saved words begin at a page boundary
+    # The kernel ends at a page boundary, and its last 4 bytes are the
+    # mark "RVF1": by it a programmer finds CTOP in a flash image, and
+    # with it the name and the saved words (see "The dictionary in flash").
+    .skip (60 - (KEND - address0)) & 63, 0xff
+    .ascii "RVF1"
 CTOP:   # End of the kernel.  Must be 64-aligned

@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paddle: a small Forth game to study</title>
+<style>
+@page { size: A4; margin: 10mm 10mm 11mm 10mm; }
+* { box-sizing: border-box; }
+html { font-size: 10pt; }
+body { font-family: Georgia, "DejaVu Serif", "Times New Roman", serif; color: #111; background: #fff;
+       line-height: 1.33; max-width: 190mm; margin: 0 auto; padding: 8mm 0 12mm; }
+h1 { font-size: 21pt; margin: 0 0 1mm; line-height: 1.15; }
+h2 { font-size: 13pt; margin: 4mm 0 1.2mm; padding-bottom: 1mm; border-bottom: 1.2pt solid #111;
+     break-after: avoid; }
+h3 { font-size: 10.5pt; margin: 4mm 0 1mm; break-after: avoid; }
+
+p { margin: 0 0 1.8mm; }
+.sub { font-size: 11pt; color: #444; margin-bottom: 3mm; }
+code, pre { font-family: "DejaVu Sans Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 8.4pt; }
+p code, li code, td.k code { background: #f0f0ee; padding: 0 1.5pt; border-radius: 2pt; white-space: nowrap; }
+ul, ol { margin: 0 0 2.2mm; padding-left: 5.5mm; }
+li { margin-bottom: 0.8mm; }
+pre.box { border: 0.6pt solid #999; padding: 1.5mm 3mm; margin: 1.5mm 0 2mm; line-height: 1.18;
+          break-inside: avoid; overflow-x: auto; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 0 8mm; }
+.pb { break-before: page; }
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-size: 8.5pt; font-weight: bold; color: #444; padding: 0 2mm 1mm 0;
+     font-family: Helvetica, Arial, "DejaVu Sans", sans-serif; }
+
+table.lst { margin: 0; table-layout: fixed; }
+.cols { font-family: Helvetica, Arial, sans-serif; font-size: 8.5pt; font-weight: bold; color: #444;
+        margin: 2mm 0 0.5mm; break-after: avoid; }
+.cols span:first-child { display: inline-block; width: 102mm; padding-left: 5mm; }
+.keep { break-inside: avoid; }
+table.lst td { vertical-align: top; padding: 0.8mm 0; }
+table.lst tr { break-inside: avoid; }
+table.lst tr.new td { border-top: 0.5pt solid #bbb; }
+table.lst tr.cont td { padding-top: 0; }
+table.lst td.n { width: 5mm; font-family: Helvetica, Arial, sans-serif; font-size: 6.5pt; color: #888;
+                 padding-top: 1.4mm; }
+table.lst tr.cont td.n { padding-top: 0.6mm; }
+table.lst td.c { width: 97mm; padding-right: 2mm; }
+table.lst td.c pre { margin: 0; white-space: pre; font-size: 7.8pt; line-height: 1.45; }
+table.lst td.c b { font-weight: bold; }
+table.lst td.k { font-family: Helvetica, Arial, "DejaVu Sans", sans-serif; font-size: 8pt;
+                 line-height: 1.26; color: #222; }
+table.lst td.k code { font-size: 7.5pt; }
+h3.part { font-family: Helvetica, Arial, sans-serif; font-size: 9.5pt; margin: 3mm 0 0.5mm; }
+.sc { color: #666; }
+
+table.words td, table.trace td, table.plain td { vertical-align: top; padding: 0.35mm 3mm 0.35mm 0;
+      font-size: 8.4pt; font-family: Helvetica, Arial, "DejaVu Sans", sans-serif; border-top: 0.4pt solid #ddd; }
+table.words tr, table.trace tr, table.plain tr { break-inside: avoid; }
+.wordcols { columns: 2; column-gap: 7mm; }
+.wordcols .grp { break-inside: avoid; margin-bottom: 1.5mm; }
+.wordcols h4 { font-family: Helvetica, Arial, sans-serif; font-size: 8.6pt; margin: 0 0 0.3mm; break-after: avoid; }
+table.words td:nth-child(1) { width: 1%; white-space: nowrap; }
+table.words td code { font-size: 7.8pt; }
+table.trace { width: auto; margin: 1mm 0 2mm; }
+table.trace td:nth-child(1) { width: 18mm; }
+table.trace td:nth-child(2) { width: 30mm; }
+table.plain { width: auto; margin: 1mm 0 3mm; }
+table.plain td:first-child { white-space: nowrap; }
+.note { border-left: 2pt solid #111; padding: 0.5mm 0 0.5mm 3mm; margin: 2mm 0 3mm; }
+.tree { font-family: "DejaVu Sans Mono", Menlo, Consolas, monospace; font-size: 7.8pt; line-height: 1.22;
+        white-space: pre; border: 0.6pt solid #999; padding: 1.5mm 3mm; margin: 1.5mm 0 2mm; break-inside: avoid; }
+footer { margin-top: 0.5mm; font-size: 7.5pt; color: #555; font-family: Helvetica, Arial, sans-serif;
+         border-top: 0.5pt solid #bbb; padding-top: 2mm; }
+@media screen { body { padding: 10mm 6mm 16mm; } }
+@media print { body { padding: 0; max-width: none; } a { color: inherit; text-decoration: none; } }
+</style>
+</head>
+<body>
+
+<h1>Paddle: a small Forth game to study</h1>
+<p class="sub">A bat-and-ball game for two players in 74 lines of Forth, with a note beside every line.
+For RVPC eForth on the Olimex RVPC, 31-column build. The code is that of the examples gamekit.fth and paddle.fth, GPL-3.0-only.</p>
+
+<p>This is the complete program, as it is typed in at the keyboard of the machine. It is here to be read:
+every line of code has, to its right, what the line does and what it leaves on the stack. The first
+pages are what a newcomer to Forth needs for that; the two listings come after them.</p>
+
+<h2>Forth in one page</h2>
+<div class="two">
+<div>
+<h3>Words and the stack</h3>
+<p>A Forth program is a row of <em>words</em> with blanks between them, carried out from left to right.
+Almost anything can be a word: <code>+</code>, <code>.SC</code>, <code>+!</code> and <code>?DUP</code>
+are words like <code>DUP</code>.</p>
+<p>Words hand numbers to each other on the <em>stack</em>, a pile of numbers. A number in the program puts
+itself on top of the pile. A word takes what it needs from the top and puts its answer back there:</p>
+<pre class="box">2 3 + .      prints 5</pre>
+<p><code>2</code> and <code>3</code> go on the stack, <code>+</code> takes both and leaves 5,
+<code>.</code> takes the 5 and prints it. There are no brackets and no rules of precedence:
+<code>2 3 + 4 *</code> is 20.</p>
+
+<h3>New words</h3>
+<pre class="box">: SQUARE ( n -- n*n ) DUP * ;
+7 SQUARE .   prints 49</pre>
+<p><code>:</code> begins a new word, the name comes next, <code>;</code> ends it. From then on
+<code>SQUARE</code> is a word like any other. A Forth program is built this way from the bottom up: small
+words first, then words that use them. The last word of this program, <code>PADDLE</code>, is the game.</p>
+</div>
+<div>
+<h3>Stack comments</h3>
+<p>Text between <code>(</code> and <code>)</code> is a comment. By custom it shows the stack before and
+after the word, the top of the stack on the right:</p>
+<pre class="box">( x y -- )    takes two numbers, leaves none
+( n -- s )    takes one, leaves one
+( -- f )      takes none, leaves a flag</pre>
+<p>The notes in the listings show the stack in the same way: ( a m c ) means three numbers, c on top.
+The letters used here: <b>p</b> a player (0 left, 1 right), <b>x y</b> a column and a row,
+<b>c</b> the code of a character, <b>a</b> an address in memory, <b>m</b> one bit, <b>n</b> any number,
+<b>s</b> a sign (−1, 0 or 1), <b>f</b> a flag.</p>
+
+<h3>Flags</h3>
+<p>A flag is a number that means yes or no: 0 is false, anything else is true. Words that compare, like
+<code>=</code> and <code>&lt;</code>, leave −1 for true. <code>IF</code>, <code>WHILE</code> and
+<code>UNTIL</code> take a flag from the stack.</p>
+
+<h3>Variables and memory</h3>
+<p>A variable is a word that leaves an <em>address</em>. <code>@</code> ("fetch") takes an address and
+leaves what is stored there; <code>!</code> ("store") takes a number and an address:</p>
+<pre class="box">VARIABLE BX
+30 BX !      BX is now 30
+BX @ .       prints 30</pre>
+<p>A <em>cell</em> is one number in memory, 4 bytes here. <code>C@</code> and <code>C!</code> do the same
+with a single byte, which is what one character on the screen is.</p>
+</div>
+</div>
+
+<h2>One word, step by step</h2>
+<p>The best way to read a Forth word is to write the stack down after every step. Here is
+<code>PT</code> from the game, which finds a point on the screen, for the point in column 5, row 8:</p>
+<pre class="box">: PT ( x y -- a m ) OVER 1 AND OVER 1 AND 2* + &gt;R
+  2/ SWAP 2/ SWAP SCR 1 R&gt; LSHIFT ;</pre>
+<table class="trace"><thead><tr><th>Word</th><th>Stack after it</th><th></th></tr></thead><tbody><tr><td><code></code></td><td><code>5 8</code></td><td>the point's column and row, put there by <code>5 8 PT</code></td></tr>
+<tr><td><code>OVER</code></td><td><code>5 8 5</code></td><td>a copy of x</td></tr>
+<tr><td><code>1 AND</code></td><td><code>5 8 1</code></td><td>its lowest bit: 1, x is odd, so the point is in the right half of its cell</td></tr>
+<tr><td><code>OVER</code></td><td><code>5 8 1 8</code></td><td>a copy of y</td></tr>
+<tr><td><code>1 AND</code></td><td><code>5 8 1 0</code></td><td>0, y is even: the upper half</td></tr>
+<tr><td><code>2*</code></td><td><code>5 8 1 0</code></td><td>twice that: still 0 (for an odd y it would be 2)</td></tr>
+<tr><td><code>+</code></td><td><code>5 8 1</code></td><td>the number of the quarter: 0 upper left, 1 upper right, 2 lower left, 3 lower right</td></tr>
+<tr><td><code>&gt;R</code></td><td><code>5 8</code></td><td>put aside on the return stack</td></tr>
+<tr><td><code>2/ SWAP</code></td><td><code>4 5</code></td><td>half of y: the cell is in text row 4; then x to the top</td></tr>
+<tr><td><code>2/ SWAP</code></td><td><code>2 4</code></td><td>half of x: text column 2; then back in the order that <code>SCR</code> wants</td></tr>
+<tr><td><code>SCR</code></td><td><code>a</code></td><td>the address of the character in column 2, row 4</td></tr>
+<tr><td><code>1 R&gt;</code></td><td><code>a 1 1</code></td><td>the number 1, and the quarter's number back from the return stack</td></tr>
+<tr><td><code>LSHIFT</code></td><td><code>a 2</code></td><td>1 shifted left by 1 bit: 2, the bit of the upper right quarter</td></tr></tbody></table>
+<p>The answer: the address of the character in column 2, row 4, and 2, the bit of its upper right quarter.
+Any line of the listings can be worked through like this with a pencil.</p>
+
+<h2>The words that the program uses</h2>
+<p>These come with the Forth. Everything else in the listings is defined there.</p>
+<div class="wordcols"><div class="grp"><h4>Stack</h4><table class="words"><tbody><tr><td><code>DUP <span class="sc">( a -- a a )</span></code></td><td>copy the top number</td></tr>
+<tr><td><code>DROP <span class="sc">( a -- )</span></code></td><td>throw the top number away</td></tr>
+<tr><td><code>SWAP <span class="sc">( a b -- b a )</span></code></td><td>exchange the top two</td></tr>
+<tr><td><code>OVER <span class="sc">( a b -- a b a )</span></code></td><td>copy the second one to the top</td></tr>
+<tr><td><code>ROT <span class="sc">( a b c -- b c a )</span></code></td><td>bring the third one to the top</td></tr>
+<tr><td><code>2DUP <span class="sc">( a b -- a b a b )</span></code></td><td>copy the top two</td></tr>
+<tr><td><code>2DROP <span class="sc">( a b -- )</span></code></td><td>throw the top two away</td></tr>
+<tr><td><code>?DUP <span class="sc">( a -- a a | 0 )</span></code></td><td>copy the top number if it is not 0</td></tr>
+<tr><td><code>&gt;R R&gt;</code></td><td>put the top number aside (on the return stack), take it back; both in one word</td></tr></tbody></table></div>
+<div class="grp"><h4>Arithmetic</h4><table class="words"><tbody><tr><td><code>+ - * / <span class="sc">( a b -- c )</span></code></td><td>add, subtract, multiply, divide</td></tr>
+<tr><td><code>MOD <span class="sc">( a b -- r )</span></code></td><td>the remainder of a / b</td></tr>
+<tr><td><code>/MOD <span class="sc">( a b -- r q )</span></code></td><td>the remainder and the quotient of a / b</td></tr>
+<tr><td><code>1+ 1- 2* 2/ <span class="sc">( a -- b )</span></code></td><td>add 1, subtract 1, double, halve</td></tr>
+<tr><td><code>LSHIFT RSHIFT <span class="sc">( a n -- b )</span></code></td><td>a shifted left, right by n bits: 1 2 LSHIFT is 4, 12 2 RSHIFT is 3</td></tr>
+<tr><td><code>RND <span class="sc">( n -- u )</span></code></td><td>a number from 0 to n − 1, by chance</td></tr>
+<tr><td><code>NEGATE <span class="sc">( a -- -a )</span></code></td><td>change the sign</td></tr>
+<tr><td><code>MAX MIN <span class="sc">( a b -- c )</span></code></td><td>the larger, the smaller of the two</td></tr>
+<tr><td><code>CELLS <span class="sc">( n -- n*4 )</span></code></td><td>the size of n cells in bytes</td></tr></tbody></table></div>
+<div class="grp"><h4>Flow, inside a definition only</h4><table class="words"><tbody><tr><td><code>IF ... ELSE ... THEN</code></td><td>IF takes a flag: true runs the first part, false the second</td></tr>
+<tr><td><code>limit first DO ... LOOP</code></td><td>repeat with I = first, first+1 ... limit−1</td></tr>
+<tr><td><code>DO ... n +LOOP</code></td><td>the same in steps of n</td></tr>
+<tr><td><code>BEGIN ... UNTIL</code></td><td>repeat until the flag that UNTIL takes is true</td></tr>
+<tr><td><code>BEGIN ... WHILE ... REPEAT</code></td><td>repeat as long as the flag that WHILE takes is true</td></tr>
+<tr><td><code>EXIT</code></td><td>leave the word now (UNLOOP first, inside DO ... LOOP)</td></tr></tbody></table></div>
+<div class="grp"><h4>Comparing and logic</h4><table class="words"><tbody><tr><td><code>= &lt; &gt; <span class="sc">( a b -- f )</span></code></td><td>true if equal, less, greater</td></tr>
+<tr><td><code>U&lt; <span class="sc">( a b -- f )</span></code></td><td>less, taking both as unsigned</td></tr>
+<tr><td><code>0&lt; <span class="sc">( a -- f )</span></code></td><td>true if a is negative</td></tr>
+<tr><td><code>AND OR XOR <span class="sc">( a b -- c )</span></code></td><td>bit by bit; OR also joins two flags</td></tr>
+<tr><td><code>NOT <span class="sc">( a -- b )</span></code></td><td>all bits turned round: true becomes false</td></tr></tbody></table></div>
+<div class="grp"><h4>Memory</h4><table class="words"><tbody><tr><td><code>@ <span class="sc">( a -- n )</span></code></td><td>fetch the cell at address a</td></tr>
+<tr><td><code>! <span class="sc">( n a -- )</span></code></td><td>store n in the cell at a</td></tr>
+<tr><td><code>+! <span class="sc">( n a -- )</span></code></td><td>add n to the cell at a</td></tr>
+<tr><td><code>C@ C!</code></td><td>the same as @ and ! for one byte</td></tr>
+<tr><td><code>FILL <span class="sc">( a n c -- )</span></code></td><td>store byte c n times from a on</td></tr>
+<tr><td><code>COUNT <span class="sc">( a -- a+1 n )</span></code></td><td>a string's first character and length</td></tr>
+<tr><td><code>BL <span class="sc">( -- 32 )</span></code></td><td>the code of a blank</td></tr></tbody></table></div>
+<div class="grp"><h4>Screen, keys, sound, time</h4><table class="words"><tbody><tr><td><code>SCR <span class="sc">( x y -- a )</span></code></td><td>address of the screen cell in column x, row y</td></tr>
+<tr><td><code>PAGE <span class="sc">( -- )</span></code></td><td>clear the screen</td></tr>
+<tr><td><code>AT-XY <span class="sc">( x y -- )</span></code></td><td>put the cursor in column x, row y</td></tr>
+<tr><td><code>CURSOR <span class="sc">( f -- )</span></code></td><td>0 hides the cursor, 1 shows it</td></tr>
+<tr><td><code>GLYPH! <span class="sc">( r0 ... r7 c -- )</span></code></td><td>give character c (144 to 159) a shape: eight rows of pixels</td></tr>
+<tr><td><code>. <span class="sc">( n -- )</span></code></td><td>print a number</td></tr>
+<tr><td><code>." text" <span class="sc">( -- )</span></code></td><td>print the text</td></tr>
+<tr><td><code>$" text" <span class="sc">( -- a )</span></code></td><td>leave the address of the text</td></tr>
+<tr><td><code>?KEY <span class="sc">( -- c true | false )</span></code></td><td>the next key, if one is waiting</td></tr>
+<tr><td><code>BEEP <span class="sc">( hz ms -- )</span></code></td><td>a tone; the program goes on meanwhile</td></tr>
+<tr><td><code>MS <span class="sc">( n -- )</span></code></td><td>wait n thousandths of a second</td></tr></tbody></table></div>
+<div class="grp"><h4>Defining and keeping</h4><table class="words"><tbody><tr><td><code>: name ... ;</code></td><td>define a new word</td></tr>
+<tr><td><code>VARIABLE name</code></td><td>a word that leaves the address of one cell</td></tr>
+<tr><td><code>CREATE name n ALLOT</code></td><td>the same with n bytes</td></tr>
+<tr><td><code>MARKER name</code></td><td>a word that removes itself and all later words</td></tr>
+<tr><td><code>SAVE</code></td><td>move the new words from RAM to flash</td></tr>
+<tr><td><code>EMPTY</code></td><td>forget the new words that are not saved</td></tr></tbody></table></div></div>
+
+<h2>The game on the screen and in memory</h2>
+<p>The screen has 31 columns and 18 rows of characters, counted from 0. Sixteen of the characters, 128
+to 143, are a cell cut into four quarters, each lit or dark: the code is 128 + 1 (upper left) + 2 (upper
+right) + 4 (lower left) + 8 (lower right). With them the program draws <em>points</em>, 62 across and 36
+down: point x y is one quarter of the character in column x/2, row y/2. <code>x y SCR</code> is the
+address of the character in column x, row y; <code>C@</code> and <code>C!</code> read and change it.</p>
+<pre class="box">      text column  0    5    10   15   20   25   30
+      point column 0    10   20   30   40   50   60
+                   |    |    |    |    |    |    |
+  row  0, y  0  1         3               5         the scores
+  row  1, y  2  3  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄  wall: point row 3
+  row  2, y  4  5                 ▖                 top of the field: point row 4
+  row  3, y  6  7                 ▖                 
+  row  4, y  8  9                 ▖             ▖   right bat: 1 POS holds 9
+  row  5, y 10 11                 ▖             ▌   
+  row  6, y 12 13                 ▖    ▗        ▘   the ball: BX = 41, BY = 13
+  row  7, y 14 15                 ▖                 
+  row  8, y 16 17   ▗             ▖                 left bat: 0 POS holds 17
+  row  9, y 18 19   ▐             ▖                 
+  row 10, y 20 21   ▝             ▖                 
+  row 11, y 22 23                 ▖                 
+  row 12, y 24 25                 ▖                 
+  row 13, y 26 27                 ▖                 
+  row 14, y 28 29                 ▖                 
+  row 15, y 30 31                 ▖                 
+  row 16, y 32 33                 ▖                 bottom of the field: point row 33
+  row 17, y 34 35  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀  wall: point row 34</pre>
+<div class="two">
+<div>
+<h3>Characters</h3>
+<table class="plain"><tbody>
+<tr><td><code>128</code> to <code>143</code></td><td>a cell with some of its four quarters lit</td></tr>
+<tr><td><code>128</code></td><td>all four dark: the empty court</td></tr>
+<tr><td><code>144</code> to <code>159</code></td><td>the same sixteen with round dots: the ball's cell. The machine has no shapes for these; the game makes them</td></tr>
+<tr><td><code>140 131</code></td><td>lower half, upper half: the walls</td></tr>
+<tr><td><code>32</code></td><td>a blank (what <code>PAGE</code> fills the screen with)</td></tr>
+</tbody></table>
+<h3>Keys</h3>
+<table class="plain"><tbody>
+<tr><td>Left bat</td><td>W up, S down</td></tr>
+<tr><td>Right bat</td><td>I up, K down, or the cursor keys up and down</td></tr>
+<tr><td>Esc</td><td>ends the game</td></tr>
+</tbody></table>
+<p>One press of a key moves a bat one row of text, which is two points. A bat is four points high; at
+rest it shows as half a cell, a cell and half a cell. It sends the ball back as a wall would. But a ball
+that comes from outside onto an end of a bat (down onto its top point or the corner above it, up onto its
+bottom point or the corner below it) goes back the way it came. A ball that passes above or below a bat
+flies on to the edge of the screen, and the other player has a point. Nine points win.</p>
+</div>
+<div>
+<h3>What the program remembers</h3>
+<table class="plain"><tbody>
+<tr><td><code>p POS</code></td><td>top point row of player p's bat (5 to 29)</td></tr>
+<tr><td><code>p DIR</code></td><td>points that bat has still to go: below 0 up, 0 none, above 0 down</td></tr>
+<tr><td><code>p PTS</code></td><td>player p's points in the game</td></tr>
+<tr><td><code>BX BY</code></td><td>the ball's point column and row</td></tr>
+<tr><td><code>DX DY</code></td><td>the ball's direction: −1 or 1 each (left or right, up or down)</td></tr>
+<tr><td><code>T</code></td><td>ticks until the ball moves again</td></tr>
+</tbody></table>
+<p><code>POS</code>, <code>DIR</code> and <code>PTS</code> are not variables but words that take the
+player's number and leave an address, so one word can serve both players:
+<code>0 POS @</code> is the left bat's row, <code>1 POS @</code> the right one's.</p>
+</div>
+</div>
+
+<div class="keep"><h2>Listing 1: gamekit.fth, the words that games share</h2>
+<p>Paddle needs these, so they are typed in first. Type the left column, line by line, each with Enter;
+the machine answers <code>ok</code>. A line that begins with two blanks goes on with the word of the line
+above it.</p>
+<div class="cols"><span>Type this</span><span>What it does</span></div><table class="lst"><tbody>
+<tr class="new"><td class="n">1</td><td class="c"><pre>MARKER <b>NOKIT</b></pre></td><td class="k">Makes a word <code>NOKIT</code>. Running <code>NOKIT</code> later removes it again, with everything defined after it: the undo for this whole file.</td></tr>
+</tbody></table></div>
+<table class="lst"><tbody>
+<tr class="new"><td class="n">2</td><td class="c"><pre>CREATE <b>G</b> 24 ALLOT</pre></td><td class="k">Makes a word <code>G</code> and sets 24 bytes aside for it. <code>G</code> leaves the address of those bytes: six cells of 4 bytes, three for each player.</td></tr>
+<tr class="new"><td class="n">3</td><td class="c"><pre>VARIABLE <b>T</b></pre></td><td class="k">One more cell, for the timing of the game. <code>T</code> leaves its address: <code>T @</code> reads the cell, <code>5 T !</code> writes 5 into it.</td></tr>
+<tr class="new"><td class="n">4</td><td class="c"><pre>: <b>POS</b> <span class="sc">( p -- a )</span> CELLS G + ;</pre></td><td class="k">Address of player p's first cell. <code>CELLS</code> turns p into p × 4 bytes, <code>G +</code> adds where the cells begin. Player 0 gets G, player 1 gets G + 4.</td></tr>
+<tr class="new"><td class="n">5</td><td class="c"><pre>: <b>DIR</b> <span class="sc">( p -- a )</span> 2 + POS ;</pre></td><td class="k">Address of the second cell: simply <code>POS</code> of player p + 2. So the six cells lie in the order POS0 POS1 DIR0 DIR1 PTS0 PTS1.</td></tr>
+<tr class="new"><td class="n">6</td><td class="c"><pre>: <b>PTS</b> <span class="sc">( p -- a )</span> 4 + POS ;</pre></td><td class="k">Address of the third cell, the points: <code>POS</code> of p + 4.</td></tr>
+<tr class="new"><td class="n">7</td><td class="c"><pre>: <b>.SC</b> 2 0 DO I 16 * 6 + 0 AT-XY I PTS @ . LOOP ;</pre></td><td class="k">Show both scores. The loop runs twice, with <code>I</code> = 0 and then 1. <code>I 16 * 6 +</code> is column 6 or 22, <code>0 AT-XY</code> puts the cursor there in row 0, <code>I PTS @ .</code> fetches that player's points and prints them.</td></tr>
+<tr class="new"><td class="n">8</td><td class="c"><pre>: <b>TOP</b> <span class="sc">( -- n )</span> 0 PTS @ 1 PTS @ MAX ;</pre></td><td class="k">The higher of the two scores: fetch both, <code>MAX</code> keeps the larger one.</td></tr>
+<tr class="new"><td class="n">9</td><td class="c"><pre>: <b>WINS</b> <span class="sc">( n -- )</span> . ."  WINS" ;</pre></td><td class="k">Prints n and then the text WINS. Paddle does not use it; the other games do.</td></tr>
+<tr class="new"><td class="n">10</td><td class="c"><pre>: <b>DONE</b> 1 CURSOR 10 0 AT-XY ;</pre></td><td class="k">The end of a game: cursor on again and put in the top row between the scores, which is where <code>ok</code> will then appear.</td></tr>
+<tr class="new"><td class="n">11</td><td class="c"><pre>: <b>C+!</b> <span class="sc">( n a -- )</span> DUP C@ ROT + SWAP C! ;</pre></td><td class="k">Add n to the byte at address a (paddle does not use it). ( n a ) <code>DUP C@</code> → ( n a b ), <code>ROT +</code> → ( a b+n ), <code>SWAP C!</code> stores the sum.</td></tr>
+<tr class="new"><td class="n">12</td><td class="c"><pre>: <b>SEEK</b> <span class="sc">( c a -- n )</span> COUNT 0 DO 2DUP I + C@ 95 AND =</pre></td><td class="k">Look for key c in a string of keys. <code>COUNT</code> turns the string's address into ( address-of-first-character length ). The loop runs <code>I</code> from 0 to length − 1. <code>2DUP I + C@</code> fetches character number I, <code>95 AND</code> clears two of its bits (see <code>KEY#</code>), <code>=</code> compares it with c.</td></tr>
+<tr class="cont"><td class="n">13</td><td class="c"><pre>  IF 2DROP I UNLOOP EXIT THEN LOOP</pre></td><td class="k">Equal: throw c and the address away, leave <code>I</code> as the answer and leave the word at once. <code>UNLOOP</code> tidies the loop up before <code>EXIT</code>.</td></tr>
+<tr class="cont"><td class="n">14</td><td class="c"><pre>  2DROP -1 ;</pre></td><td class="k">The loop came to its end, so c is not in the string: throw both away and answer −1.</td></tr>
+<tr class="new"><td class="n">15</td><td class="c"><pre>: <b>KEY#</b> <span class="sc">( c a -- n )</span> SWAP 95 AND DUP 27 =</pre></td><td class="k">What does the key with code c mean? <code>95 AND</code> clears two bits of the code: a small letter becomes a capital (w 119 → W 87) and the cursor keys 201 to 204 become I, J, K, L. Then: is it 27, the Esc key?</td></tr>
+<tr class="cont"><td class="n">16</td><td class="c"><pre>  IF 2DROP -2 EXIT THEN SWAP SEEK ;</pre></td><td class="k">Esc: throw everything away and answer −2. Otherwise <code>SWAP</code> puts ( c a ) back in order and <code>SEEK</code> gives the key's place in the string, or −1.</td></tr>
+<tr class="new"><td class="n">17</td><td class="c"><pre>: <b>GKEY</b> <span class="sc">( a -- n )</span> BEGIN ?KEY WHILE OVER KEY#</pre></td><td class="k">Read keys until one means something. <code>?KEY</code> leaves ( c true ) if a key is waiting, else only ( false ); <code>WHILE</code> goes on only on true. <code>OVER KEY#</code> asks what c means: the stack is now ( a n ).</td></tr>
+<tr class="cont"><td class="n">18</td><td class="c"><pre>  DUP 1+ IF SWAP DROP EXIT THEN</pre></td><td class="k"><code>DUP 1+</code> is 0 only if n is −1. Any other n is an answer: <code>SWAP DROP</code> removes the string's address, <code>EXIT</code> leaves with n.</td></tr>
+<tr class="cont"><td class="n">19</td><td class="c"><pre>  DROP REPEAT DROP -1 ;</pre></td><td class="k">n was −1, a key that means nothing: drop it, and <code>REPEAT</code> goes back to <code>BEGIN</code> for the next key. When no key is left: drop the address and answer −1.</td></tr>
+<tr class="new"><td class="n">20</td><td class="c"><pre>SAVE</pre></td><td class="k">Moves everything typed so far from RAM to flash, where it stays when the power is off.</td></tr>
+</tbody></table>
+
+<h2>Who calls whom in the game</h2>
+<p>The listing below goes from the small words to the big one. To see the plan, read it the other way, from
+<code>PADDLE</code> down:</p>
+<div class="tree">PADDLE
+  START                      once: zero the cells, draw everything
+    COURT                      screen, walls, centre line, bats
+      WALLS  DOT  BAT
+    SERVE  .SC  BALL
+  30 MS                      then round and round:
+  TICK
+    MOVE  (for each player)    a bat, one point, if it has still to go
+      SGN                        which way
+      SHIFT                      take away, new row, draw
+        BAT                        four points
+          DOT                        turn one point over
+            PT                         its character and its bit
+            TURN                       turn bits of a character over
+    STEP  (every second tick)  the ball, one point
+      BALL                       take it away (PT, TURN)
+      RISE                       one row; off a wall: DY FLIP
+        BY+
+      BATS                       in front of a bat?
+        HIT                        on the bat: BACK; on its end: DY FLIP too
+          FROM                       counted from the end it comes from
+          BACK                       tone, DX FLIP
+      ENDS                       at the edge of the screen?
+        OUT                        a point, new ball
+          .SC  SERVE
+      BALL                       draw it
+  KEYS                       a key gives a bat two points (one row) to go
+    GKEY  (gamekit)
+      KEY#
+        SEEK
+  TOP                        nine points yet?
+  DONE                       after the loop</div>
+
+<div class="keep"><h2>Listing 2: paddle.fth, the game</h2>
+<p>First it makes the shapes for the round ball. Then it comes in three parts, each small enough for the memory that new words go to. <code>SAVE</code> at the
+end of a part moves it to flash and makes room for the next.</p>
+<div class="cols"><span>Type this</span><span>What it does</span></div><h3 class="part">The round dots: shapes of the game&#x27;s own</h3><table class="lst"><tbody>
+<tr class="new"><td class="n">1</td><td class="c"><pre>: <b>HALF</b> <span class="sc">( n -- e u u e )</span> DUP 1 AND 240 * SWAP 2/ 15 * +</pre></td><td class="k">Four rows of pixels for two quarters side by side; n says which are lit: 1 the left one, 2 the right one. In a row, 128 is the leftmost pixel and 1 the rightmost: 240 is the left four pixels, 15 the right four. This line makes u, a full row.</td></tr>
+<tr class="cont"><td class="n">2</td><td class="c"><pre>  DUP 102 AND SWAP 2DUP SWAP ;</pre></td><td class="k"><code>DUP 102 AND</code> makes e, the first and the last row: only the two middle pixels of each quarter (102 is 01100110 in binary). Then the rows in order: ( e u u e ).</td></tr>
+</tbody></table></div>
+<table class="lst"><tbody>
+<tr class="new"><td class="n">3</td><td class="c"><pre>: <b>DOTS</b> 16 0 DO I 3 AND HALF I 2 RSHIFT HALF</pre></td><td class="k"><code>I</code> counts 0 to 15: the lit quarters, as in the characters 128 to 143. <code>I 3 AND</code> are the upper two, <code>I 2 RSHIFT</code> the lower two; each <code>HALF</code> leaves four rows.</td></tr>
+<tr class="cont"><td class="n">4</td><td class="c"><pre>  I 144 + GLYPH! LOOP ;</pre></td><td class="k"><code>GLYPH!</code> takes the eight rows and a code: character 144 + I gets that shape, kept in flash.</td></tr>
+<tr class="new"><td class="n">5</td><td class="c"><pre>DOTS EMPTY</pre></td><td class="k">Make the sixteen shapes. <code>EMPTY</code> then forgets <code>HALF</code> and <code>DOTS</code> (words that are not saved); the shapes stay.</td></tr>
+</tbody></table>
+<div class="keep"><h3 class="part">Part 1: points, the bats and the ball</h3><table class="lst"><tbody>
+<tr class="new"><td class="n">6</td><td class="c"><pre>MARKER <b>NOPADDLE</b></pre></td><td class="k">Makes a word <code>NOPADDLE</code> that later removes the whole game again (and anything typed in after it).</td></tr>
+</tbody></table></div>
+<table class="lst"><tbody>
+<tr class="new"><td class="n">7</td><td class="c"><pre>VARIABLE <b>BX</b>  VARIABLE <b>BY</b></pre></td><td class="k">Two variables: the ball's point column and its point row.</td></tr>
+<tr class="new"><td class="n">8</td><td class="c"><pre>VARIABLE <b>DX</b>  VARIABLE <b>DY</b></pre></td><td class="k">The ball's direction. DX is −1 (left) or 1 (right); DY is −1 (up) or 1 (down).</td></tr>
+<tr class="new"><td class="n">9</td><td class="c"><pre>: <b>PT</b> <span class="sc">( x y -- a m )</span> OVER 1 AND OVER 1 AND 2* + &gt;R</pre></td><td class="k">Where on the screen is point x y? <code>OVER 1 AND</code> is 1 if x is odd: the right half of a cell. <code>OVER 1 AND 2*</code> is 2 if y is odd: the lower half. Their sum, 0 to 3, is the number of the quarter, and <code>&gt;R</code> puts it aside on the return stack. Stack now: ( x y ). This word is followed step by step under "One word, step by step".</td></tr>
+<tr class="cont"><td class="n">10</td><td class="c"><pre>  2/ SWAP 2/ SWAP SCR 1 R&gt; LSHIFT ;</pre></td><td class="k"><code>2/ SWAP 2/ SWAP</code> halves both numbers: the cell's column and row. <code>SCR</code> makes the address a of that character. <code>1 R&gt; LSHIFT</code> shifts 1 left by the quarter's number: m is 1, 2, 4 or 8, the bit that stands for the quarter in the character's code.</td></tr>
+<tr class="new"><td class="n">11</td><td class="c"><pre>: <b>TURN</b> <span class="sc">( a m -- )</span> OVER C@ XOR SWAP C! ;</pre></td><td class="k">Turn bits of a character on the screen over. <code>OVER C@</code> fetches the character at a: ( a m c ). <code>XOR</code> turns the bits of m round in it: a 1 becomes 0 and a 0 becomes 1. <code>SWAP C!</code> stores the new character.</td></tr>
+<tr class="new"><td class="n">12</td><td class="c"><pre>: <b>DOT</b> <span class="sc">( x y -- )</span> PT TURN ;</pre></td><td class="k">Turn a point over: <code>PT</code> finds its character and its bit, <code>TURN</code> turns the bit round, so a lit quarter becomes dark and a dark one lit. <code>DOT</code> twice leaves the screen as it was: the same word draws and wipes.</td></tr>
+<tr class="new"><td class="n">13</td><td class="c"><pre>: <b>BAT</b> <span class="sc">( p -- )</span> DUP 55 * 3 + SWAP POS @</pre></td><td class="k">Turn the four points of player p's bat over. <code>DUP 55 * 3 +</code> makes the bat's point column from p: 3 for player 0, 58 for player 1. <code>SWAP POS @</code> fetches the bat's top row. Stack now: ( x y ).</td></tr>
+<tr class="cont"><td class="n">14</td><td class="c"><pre>  DUP 4 + SWAP DO DUP I DOT LOOP DROP ;</pre></td><td class="k"><code>DUP 4 + SWAP</code> gives the loop its limits: <code>I</code> runs over the rows y to y+3. In each round <code>DUP I DOT</code> turns point x I over and keeps x. <code>DROP</code> throws x away at the end.</td></tr>
+<tr class="new"><td class="n">15</td><td class="c"><pre>: <b>SGN</b> <span class="sc">( n -- s )</span> DUP 0&lt; SWAP 0 &gt; - ;</pre></td><td class="k">The sign of n. <code>DUP 0&lt;</code> is −1 if n is negative, else 0. <code>SWAP 0 &gt;</code> is −1 if n is positive, else 0. The first minus the second is −1, 0 or 1.</td></tr>
+<tr class="new"><td class="n">16</td><td class="c"><pre>: <b>SHIFT</b> <span class="sc">( s p -- )</span> DUP BAT SWAP OVER POS @ +</pre></td><td class="k">Shift player p's bat by s points. <code>DUP BAT</code> takes the bat off the screen. <code>SWAP OVER POS @ +</code> adds s to its top row: ( p y ).</td></tr>
+<tr class="cont"><td class="n">17</td><td class="c"><pre>  5 MAX 29 MIN OVER POS ! BAT ;</pre></td><td class="k">Never above row 5 (<code>5 MAX</code>) or below row 29 (<code>29 MIN</code>). <code>OVER POS !</code> stores the new row, and <code>BAT</code> draws the bat there.</td></tr>
+<tr class="new"><td class="n">18</td><td class="c"><pre>: <b>MOVE</b> <span class="sc">( p -- )</span> DUP DIR @ SGN ?DUP</pre></td><td class="k">Move a bat one point on its way. <code>DUP DIR @ SGN</code> is the way it has to go: ( p s ). <code>?DUP</code> copies s only if it is not 0: <code>IF</code> gets its flag, and a way that is not 0 is still there afterwards.</td></tr>
+<tr class="cont"><td class="n">19</td><td class="c"><pre>  IF 2DUP NEGATE SWAP DIR +! SWAP SHIFT</pre></td><td class="k">On its way, ( p s ): <code>2DUP NEGATE SWAP DIR +!</code> adds −s to the points it has to go, which makes them one less. <code>SWAP SHIFT</code> moves the bat by s and uses up both numbers.</td></tr>
+<tr class="cont"><td class="n">20</td><td class="c"><pre>  ELSE DROP THEN ;</pre></td><td class="k">At rest: only p is left, and <code>DROP</code> throws it away.</td></tr>
+<tr class="new"><td class="n">21</td><td class="c"><pre>: <b>BALL</b> BX @ BY @ PT 16 + TURN ;</pre></td><td class="k">Turn the ball's point over: that draws the ball, or takes it away again. <code>16 +</code> adds a second bit to m, so <code>TURN</code> also makes 144 to 159 of the character 128 to 143: the same quarters, shown as round dots. That makes the ball round. On a point of the centre line the ball shows as a gap; the point comes back when the ball has gone.</td></tr>
+<tr class="new"><td class="n">22</td><td class="c"><pre>: <b>FLIP</b> <span class="sc">( a -- )</span> DUP @ NEGATE SWAP ! ;</pre></td><td class="k">Turn the number in a cell round. ( a ) <code>DUP @</code> → ( a n ), <code>NEGATE</code> → ( a −n ), <code>SWAP !</code> stores it back. <code>DY FLIP</code> makes up of down, <code>DX FLIP</code> left of right.</td></tr>
+<tr class="new"><td class="n">23</td><td class="c"><pre>: <b>SERVE</b> 30 BX ! 13 RND 2* 6 + BY ! 2 RND 2* 1- DY !</pre></td><td class="k">A new ball in column 30. <code>13 RND</code> leaves a number from 0 to 12 by chance, so <code>13 RND 2* 6 +</code> is an even row from 6 to 30: between two points of the centre line. <code>2 RND 2* 1-</code> is −1 or 1 by chance: up or down, never level.</td></tr>
+<tr class="cont"><td class="n">24</td><td class="c"><pre>  30 T ! ;</pre></td><td class="k"><code>30 T !</code> makes the ball wait for 30 ticks first (see <code>TICK</code>).</td></tr>
+<tr class="new"><td class="n">25</td><td class="c"><pre>SAVE</pre></td><td class="k">Part 1 goes to flash. The RAM dictionary is empty again for part 2.</td></tr>
+</tbody></table>
+<div class="keep"><h3 class="part">Part 2: what the ball does</h3><table class="lst"><tbody>
+<tr class="new"><td class="n">26</td><td class="c"><pre>: <b>BACK</b> 880 20 BEEP DX FLIP ;</pre></td><td class="k">The ball goes back: a tone of 880 Hz for 20 ms, and <code>DX FLIP</code> makes right of left.</td></tr>
+</tbody></table></div>
+<table class="lst"><tbody>
+<tr class="new"><td class="n">27</td><td class="c"><pre>: <b>FROM</b> <span class="sc">( n -- e )</span> DY @ 0&lt; IF 3 SWAP - THEN 1+ ;</pre></td><td class="k">n is the ball's row, counted from the bat's top point: 0 to 3 on the bat. This word counts it from the end that the ball comes from. If the ball flies up (<code>DY @ 0&lt;</code>), <code>3 SWAP -</code> makes 3 − n of it, which counts from the bottom point. <code>1+</code> then makes e: 0 for the corner just outside that end, 1 for the end point, 2 to 4 for the rest of the bat.</td></tr>
+<tr class="new"><td class="n">28</td><td class="c"><pre>: <b>HIT</b> <span class="sc">( p -- )</span> BY @ SWAP POS @ - FROM DUP 5 U&lt;</pre></td><td class="k">The ball is one column in front of player p's bat. <code>BY @ SWAP POS @ -</code> is the ball's row minus the bat's top row, and <code>FROM</code> makes e of it. <code>DUP 5 U&lt;</code> is true if e is 0 to 4: on the bat or on its corner. (<code>U&lt;</code> compares without sign, so a negative number counts as very big.)</td></tr>
+<tr class="cont"><td class="n">29</td><td class="c"><pre>  IF 2 U&lt; IF DY FLIP THEN BACK ELSE DROP THEN ;</pre></td><td class="k">Then the ball goes back (<code>BACK</code>). If e is 0 or 1 (<code>2 U&lt;</code>), the corner or the end point, <code>DY FLIP</code> turns up-and-down round as well, and it goes back the way it came. Else: <code>DROP</code> throws e away, nothing happens, and the ball flies on past the bat.</td></tr>
+<tr class="new"><td class="n">30</td><td class="c"><pre>: <b>OUT</b> <span class="sc">( p -- )</span> 1 SWAP - PTS 1 SWAP +! .SC</pre></td><td class="k">The ball is out at player p's end of the screen. <code>1 SWAP -</code> is 1 − p, the other player. <code>PTS 1 SWAP +!</code> adds 1 to that player's points, <code>.SC</code> shows the scores.</td></tr>
+<tr class="cont"><td class="n">31</td><td class="c"><pre>  220 200 BEEP SERVE DX FLIP ;</pre></td><td class="k">A long low tone (220 Hz, 200 ms) and a new ball, which flies the other way.</td></tr>
+<tr class="new"><td class="n">32</td><td class="c"><pre>: <b>BY+</b> <span class="sc">( -- y )</span> BY @ DY @ + ;</pre></td><td class="k">The row that the ball flies to: its row plus DY.</td></tr>
+<tr class="new"><td class="n">33</td><td class="c"><pre>: <b>RISE</b> BY+ DUP 4 &lt; SWAP 33 &gt; OR</pre></td><td class="k">Move the ball one row. First: would the new row be above 4 or below 33? <code>DUP 4 &lt;</code> and <code>SWAP 33 &gt;</code> leave two flags, <code>OR</code> makes one of them.</td></tr>
+<tr class="cont"><td class="n">34</td><td class="c"><pre>  IF DY FLIP 440 10 BEEP THEN</pre></td><td class="k">Yes: the ball bounces off the wall. <code>DY FLIP</code> turns it round, and a click (440 Hz, 10 ms).</td></tr>
+<tr class="cont"><td class="n">35</td><td class="c"><pre>  BY+ BY ! ;</pre></td><td class="k">Work the new row out again, with the DY that is right now, and store it.</td></tr>
+<tr class="new"><td class="n">36</td><td class="c"><pre>: <b>BATS</b> BX @ 4 = IF 0 HIT THEN</pre></td><td class="k">In column 4 the ball stands in front of the left bat: let <code>HIT</code> decide for player 0.</td></tr>
+<tr class="cont"><td class="n">37</td><td class="c"><pre>  BX @ 57 = IF 1 HIT THEN ;</pre></td><td class="k">In column 57 the same for player 1.</td></tr>
+<tr class="new"><td class="n">38</td><td class="c"><pre>: <b>ENDS</b> BX @ 0 = IF 0 OUT THEN</pre></td><td class="k">In column 0 the ball has reached the left edge of the screen: it is out at player 0's end.</td></tr>
+<tr class="cont"><td class="n">39</td><td class="c"><pre>  BX @ 61 = IF 1 OUT THEN ;</pre></td><td class="k">In column 61 the same at player 1's end.</td></tr>
+<tr class="new"><td class="n">40</td><td class="c"><pre>: <b>STEP</b> BALL RISE DX @ BX +! BATS ENDS BALL ;</pre></td><td class="k">One move of the ball: take it away, one row, one column (<code>DX @ BX +!</code> adds DX to BX), look at the bats and at the ends, draw it. If it was out, <code>SERVE</code> has put it in the middle, and that is where it is drawn.</td></tr>
+<tr class="new"><td class="n">41</td><td class="c"><pre>: <b>KEYS</b> <span class="sc">( -- f )</span> BEGIN $" WISK" GKEY</pre></td><td class="k">Take all keys that are waiting. <code>$" WISK"</code> leaves the address of that string; <code>GKEY</code> answers 0 to 3 for the next key that is one of the four (cursor up and down count as I and K), −1 if no key is left, −2 for Esc.</td></tr>
+<tr class="cont"><td class="n">42</td><td class="c"><pre>  DUP 0&lt; NOT WHILE 2 /MOD 4 * 2 - SWAP DIR !</pre></td><td class="k">While the answer n is not negative: <code>2 /MOD</code> divides it by 2 and leaves the remainder and, on top, the quotient. The remainder is the player (W and S are 0 and 2, I and K are 1 and 3). <code>4 * 2 -</code> makes −2 or 2 of the quotient: two points, which is one row of text, up for W and I, down for S and K. <code>SWAP DIR !</code> stores that for the player.</td></tr>
+<tr class="cont"><td class="n">43</td><td class="c"><pre>  REPEAT 1+ ;</pre></td><td class="k">Back for the next key. After the loop <code>1+</code> turns −1 (no key left) into 0 and −2 (Esc) into −1, which is true.</td></tr>
+<tr class="new"><td class="n">44</td><td class="c"><pre>SAVE</pre></td><td class="k">Part 2 goes to flash.</td></tr>
+</tbody></table>
+<div class="keep"><h3 class="part">Part 3: the game</h3><table class="lst"><tbody>
+<tr class="new"><td class="n">45</td><td class="c"><pre>: <b>WALLS</b> 0 1 SCR 31 140 FILL 0 17 SCR 31 131 FILL ;</pre></td><td class="k">The two walls. <code>0 1 SCR 31 140 FILL</code> fills the 31 characters of row 1 with 140, the cell whose lower half is lit (128 + 4 + 8). Row 17 gets 131, the upper half (128 + 1 + 2).</td></tr>
+</tbody></table></div>
+<table class="lst"><tbody>
+<tr class="new"><td class="n">46</td><td class="c"><pre>: <b>COURT</b> PAGE 0 CURSOR 0 2 SCR 465 128 FILL WALLS</pre></td><td class="k">The court. <code>PAGE</code> clears the screen, <code>0 CURSOR</code> hides the cursor. <code>0 2 SCR 465 128 FILL</code> fills the 15 rows from row 2 on (15 × 31 = 465 characters) with 128, the cell with all four quarters dark: <code>DOT</code> works only on such cells, not on blanks. Then the walls.</td></tr>
+<tr class="cont"><td class="n">47</td><td class="c"><pre>  34 5 DO 30 I DOT 2 +LOOP 0 BAT 1 BAT ;</pre></td><td class="k">The centre line: <code>2 +LOOP</code> adds 2 to <code>I</code> each time, so <code>I</code> is 5, 7 ... 33, and every second point of column 30 is lit. Then both bats are drawn.</td></tr>
+<tr class="new"><td class="n">48</td><td class="c"><pre>: <b>START</b> G 24 0 FILL 17 0 POS ! 17 1 POS ! COURT</pre></td><td class="k">A new game. <code>G 24 0 FILL</code> sets all six cells to 0; then both bats get 17 as their top row, the middle. Then the court.</td></tr>
+<tr class="cont"><td class="n">49</td><td class="c"><pre>  1 DX ! SERVE .SC BALL ;</pre></td><td class="k">The first ball goes to the right (<code>1 DX !</code>). <code>SERVE</code> places it, <code>.SC</code> shows the scores, <code>BALL</code> draws it.</td></tr>
+<tr class="new"><td class="n">50</td><td class="c"><pre>: <b>TICK</b> 0 MOVE 1 MOVE -1 T +!</pre></td><td class="k">One tick of the game: move both bats (a bat moves only if a key gave it points to go), then count T down by 1.</td></tr>
+<tr class="cont"><td class="n">51</td><td class="c"><pre>  T @ 0&lt; IF 1 T ! STEP THEN ;</pre></td><td class="k">When T has fallen below 0: set it to 1 again and move the ball. So the ball moves on every second tick, and after a serve (T = 30) it rests for about a second.</td></tr>
+<tr class="new"><td class="n">52</td><td class="c"><pre>: <b>PADDLE</b> START BEGIN 30 MS TICK KEYS TOP 8 &gt; OR</pre></td><td class="k">The game itself. In the loop: wait 30 ms, one tick, the keys. <code>KEYS</code> leaves true for Esc, <code>TOP 8 &gt;</code> is true when somebody has 9 points; <code>OR</code> makes one flag of the two.</td></tr>
+<tr class="cont"><td class="n">53</td><td class="c"><pre>  UNTIL DONE ;</pre></td><td class="k"><code>UNTIL</code> goes back to <code>BEGIN</code> as long as the flag is false. After the loop the cursor comes back.</td></tr>
+<tr class="new"><td class="n">54</td><td class="c"><pre>SAVE</pre></td><td class="k">Part 3 goes to flash. Now <code>PADDLE</code> starts the game.</td></tr>
+</tbody></table>
+
+<h2>Things to try</h2>
+<p>A word is changed by typing it in again under the same name; everything that calls it uses the new one
+at once. <code>SAVE</code> keeps a change, <code>EMPTY</code> takes it back.</p>
+<ol>
+<li>Make every ball start in the middle row: in <code>SERVE</code>, put <code>18</code> where
+<code>13 RND 2* 6 +</code> stands.</li>
+<li>Make the ball twice as fast: in <code>TICK</code>, change <code>1 T !</code> to <code>0 T !</code>. Why?</li>
+<li>Play to five points: which number in <code>PADDLE</code> has to change?</li>
+<li>Two rows for each key press: what must stand in <code>KEYS</code> in place of <code>4 * 2 -</code>?</li>
+<li>Work through <code>SGN</code> with a pencil, as shown for <code>PT</code>, for −2, for 0 and for 3.</li>
+<li>Type <code>: DIAG 34 4 DO I I DOT LOOP ;</code> and <code>START DIAG</code>. What does
+<code>START DIAG DIAG</code> show, and why?</li>
+<li>Harder: make the bats six points high. Which words know that a bat has four points?</li>
+</ol>
+
+
+</body>
+</html>

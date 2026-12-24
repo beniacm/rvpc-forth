@@ -38,5 +38,9 @@ SECTIONS
     ASSERT((DRV_RAM_BASE & 0xFF) == 0, "DRV_RAM_BASE must be a multiple of 256")
     ASSERT(image_end == CTOP && (CTOP & 63) == 0,
            "the kernel must end on a flash page boundary")
+    ASSERT((font & 63) == 0,
+           "the character shapes must begin a flash page (GLYPH! rewrites their last two pages)")
+    ASSERT(CTOP - font_end == GTAIL,
+           "GTAIL in forth.S is not the number of bytes from the character shapes to CTOP")
     ASSERT(CTOP <= 0x3800, "less than 2 KB of flash left for saved words")
 }

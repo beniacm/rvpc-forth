@@ -17,9 +17,11 @@
  *
  * ----------------------------------------------------------------------
  * The screen is VID_ROWS x VID_COLS characters at vid_screen, row by row,
- * one character code per byte.  Codes 0x20..0x7F have glyphs (font.inc)
- * and, with TERM_GFX, 0x80..0xBF (graphics, gfx.inc); anything else
- * stored there directly shows as garbage (but does no harm).
+ * one character code per byte.  Codes 0x20..0x7F have glyphs (font.inc;
+ * 0x7F is an arrow down) and, with TERM_GFX, 0x80..0x9F (gfx.inc: the
+ * TERM_GFX_N quarter blocks, then TERM_USR_N characters of the user,
+ * which are full blocks as long as nothing has written them); anything
+ * else stored there directly shows as garbage (but does no harm).
  * The cursor is at (term_row, term_col); both are always inside the
  * screen, because the video interrupt uses them at any moment.  Write to
  * them only through term_at.
@@ -37,8 +39,9 @@
  *        32..127  shown at the cursor; the cursor moves right and, after
  *                 the last column, to the start of the next line
  *                 (scrolling if that was the last line)
- *       128..191  graphics, shown the same way (TERM_GFX)
- *       192..255  ignored (TERM_GFX)
+ *       128..159  graphics, shown the same way (TERM_GFX; the last
+ *                 one is 127 + TERM_GFX_N + TERM_USR_N)
+ *       160..255  ignored (TERM_GFX)
  *        13 CR    cursor to the start of the line
  *        10 LF    cursor down, same column; at the bottom the screen
  *                 scrolls up one line instead
@@ -51,7 +54,7 @@
 term_emit:
 #if TERM_GFX
     andi  a0, a0, 0xFF
-    li    a2, 0xC0
+    li    a2, 0x80 + TERM_GFX_N + TERM_USR_N
     bgeu  a0, a2, te_ret
 #else
     andi  a0, a0, 0x7F

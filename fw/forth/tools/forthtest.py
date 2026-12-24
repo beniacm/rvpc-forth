@@ -8,12 +8,12 @@
 #                     [--stock RV003eForth.bin] [--only NAME,...] [--quick]
 #                     [--jobs N] [-v]
 #        --only   scenarios to run (basic ram save errors video turnkey
-#                 marker cut cut-ops words see scratch names byaddr kit code
-#                 recurse gfx beep list change change-full change-game arrows
-#                 stacks paddle blocks trails rows
+#                 marker title cut cut-ops words see scratch names byaddr
+#                 kit code recurse gfx glyph beep list change change-full
+#                 change-game arrows stacks paddle blocks trails rows
 #                 bench);
-#                 --quick: basic, save, see, scratch, names, byaddr, kit,
-#                 code, recurse, gfx, beep, arrows and one cut
+#                 --quick: basic, save, title, see, scratch, names, byaddr,
+#                 kit, code, recurse, gfx, glyph, beep, arrows and one cut
 #        -v       show all failed checks of a run, not just the first six
 #        ("make test" calls it)
 #
@@ -32,7 +32,8 @@
 # (generous: a dictionary search takes about 10 ms while the screen is on).
 # At the end of a run the flash image and the simulator's flash counters
 # are checked: the chain of blocks, blank flash behind it, the number of
-# page erases.
+# page erases; and that the kernel is as it was built, with a name field
+# and a version that tools/imageid.py reads the way the kernel does.
 #
 # The scenarios marked "both" run twice, with the simulator's two models of
 # a busy flash controller (CPU stalled / flash still readable).
@@ -49,12 +50,20 @@
 # with what should happen; for blocks, which is played by one and by two,
 # the test has the game a second time, in Python.  All type gamekit.fth in
 # first.  They leave pictures in BUILD_DIR/../manual/ (default build
-# only).  rows types the four files in, in two groups, and lets SEE
+# only).  Every code from 128 on that a game has on a screen must be one
+# of the graphics characters that there are (128 .. 159), one that the
+# game is known to draw with (GAME_CODES), and, if it is a user's
+# character (144 .. 159), one that has a shape in the flash.  After a
+# game's file was typed in, the user's characters must have the shapes
+# that ../term/tools/mkgfx.py draws for it.  glyph tests GLYPH! and
+# GLYPH@ with a look at the flash after every step.
+# rows types the four files in, in two groups, and lets SEE
 # list every colon word of them: none may be longer than three rows of
 # the screen.
 
 import argparse
 import concurrent.futures
+import copy
 import importlib.util
 import os
 import re
@@ -77,6 +86,31 @@ def load_simcheck():
 
 
 simcheck = load_simcheck()
+
+
+def load_mkgfx():
+    """The generator of the graphics glyphs (../term/tools/mkgfx.py): the
+    tests compare the image with what it draws."""
+    spec = importlib.util.spec_from_file_location(
+        "mkgfx", os.path.join(HERE, "..", "..", "term", "tools", "mkgfx.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+mkgfx = load_mkgfx()
+
+
+def load_imageid():
+    """tools/imageid.py: how a programmer reads name and version out of a
+    flash image.  The tests hold the kernel against it."""
+    spec = importlib.util.spec_from_file_location("imageid", os.path.join(HERE, "imageid.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+imageid = load_imageid()
 
 
 class Failed(Exception):
@@ -140,11 +174,46 @@ class Build:
         os.makedirs(self.out, exist_ok=True)
         s = self.syms = read_symbols(self.elf, nm)
         self.cols, self.rows = s["VID_COLS"], s["VID_ROWS"]
+        self.ftop = s["CTOP"] + imageid.NAME    # the first block of saved words
+        with open(os.path.join(bdir, "forth.bin"), "rb") as f:
+            self.kernel = f.read()              # the image as built: 0 .. CTOP
+        # the character shapes: 8 bytes for each code from 32 on; the last
+        # 16, the user's characters 144..159, are two flash pages that
+        # GLYPH! writes (erased in the image as built)
+        self.font = s["font"]
+        self.last_glyph = 31 + (s["font_end"] - s["font"]) // 8
+        self.uglyph = s["font_end"] - 8 * USER_N
         self.d0 = s["DRV_VARS"] & ~15           # dumps: driver variables, screen,
         self.d1 = s["RMAP"]                     # the Forth's user area, TIB, RAM dictionary
         self.sim = simcheck.Build(bdir, emu, nm, False, name="forth", out="test")
         self.manual = os.path.join(os.path.dirname(os.path.abspath(bdir)), "manual")
         self.default = s["VID_COLS"] == 31 and not self.sim.unrolled
+
+
+USER_FIRST, USER_N = 144, 16        # the user's characters (GLYPH!)
+
+
+def glyph_bytes(rows):
+    """8 row values as GLYPH! takes them (bit 7 = the leftmost pixel, only
+    8 bits count) -> the 8 bytes that the flash holds (bit 0 leftmost)."""
+    return bytes(int("{:08b}".format(r & 0xFF)[::-1], 2) for r in rows)
+
+
+def glyph_rows(data):
+    """The reverse: 8 bytes of the table -> the row values of GLYPH@."""
+    return [int("{:08b}".format(x)[::-1], 2) for x in data]
+
+
+def user_glyphs(flash, b):
+    """The 128 bytes of the user's characters in a flash image."""
+    return flash[b.uglyph:b.uglyph + 8 * USER_N]
+
+
+def kernel_changed(flash, b):
+    """True if the kernel's part of a flash image is not as it was built.
+    The two pages of the user's characters are not looked at."""
+    k, u = b.kernel, b.uglyph
+    return flash[:u] != k[:u] or flash[u + 8 * USER_N:len(k)] != k[u + 8 * USER_N:]
 
 
 # scan codes of the cursor keys (each follows E0), and the letters that
@@ -191,6 +260,10 @@ class Session:
         self.info = []
         self.deep = False           # True: the run overflows a stack on purpose
         self.stack_free = None      # (data stack, return stack): bytes never used
+        self.codes = None           # a set: every code from 128 on that the run has on a
+                                    # screen must be in it, be a graphics character, and
+                                    # if it is one of the user's, have a shape in flash
+        self.codes_seen = set()
 
     # ---------------------------------------------------------------- script
     def allowance(self, line):
@@ -330,7 +403,11 @@ class Session:
         ram = os.path.join(b.out, self.name + ".ram")
         # The simulator takes 32 dump requests per run.  A scenario with
         # more is simply run again, from the start, for the next 32 (the
-        # simulation is deterministic).
+        # simulation is deterministic).  It also takes no more than 128
+        # requests of all kinds, and every typed line is one: a run with
+        # more than 96 of them gets fewer dumps at a time.
+        other = sum(1 for x in self.args + list(extra_args) if x.startswith("--"))
+        per = max(1, min(32, 128 - other))
         dumps, part = [], 0
         while True:
             cmd = [b.emu, b.elf, "--ms", "%.0f" % (self.now + 20), "--key-ms", str(self.key_ms),
@@ -338,7 +415,7 @@ class Session:
                    "--save-ram", ram] + self.args + list(extra_args)
             if self.load:
                 cmd += ["--load-flash", self.load]
-            for d in self.dumps[32 * part:32 * part + 32]:
+            for d in self.dumps[per * part:per * part + per]:
                 cmd += ["--dump", d]
             if self.strict:
                 cmd.append("--strict")
@@ -356,7 +433,7 @@ class Session:
                 self.failures.append("simulator exit status %d: %s" % (rc, " / ".join(tail)))
             dumps += self.parse_dumps(text)
             part += 1
-            if 32 * part >= len(self.dumps) or rc != 0:
+            if per * part >= len(self.dumps) or rc != 0:
                 break
         self.runs = part
         if os.path.exists(ram):
@@ -393,11 +470,21 @@ class Session:
                 self.failures.append("%s: no picture written" % what)
             elif png_has_white(path) != lit:
                 self.failures.append("%s: the picture is %s" % (what, "black" if lit else "not black"))
+        # The pictures are held against the character shapes of the image
+        # as built, with the user's characters as this run's flash has them
+        # in the end.
+        sim = b.sim
+        if self.pics and os.path.exists(flash):
+            with open(flash, "rb") as f:
+                ug = user_glyphs(f.read(), b)
+            if len(ug) == 8 * USER_N and ug != sim.font[-8 * USER_N:]:
+                sim = copy.copy(sim)
+                sim.font = sim.font[:-8 * USER_N] + ug
         for path, idx, what in self.pics:
             if idx[-1] >= len(dumps):
                 break
             try:
-                r = b.sim.examine(path, [dumps[i] for i in idx])
+                r = sim.examine(path, [dumps[i] for i in idx])
             except (simcheck.Failed, OSError) as e:
                 self.failures.append("%s: %s" % (what, e))
                 continue
@@ -408,7 +495,21 @@ class Session:
                 self.failures.append("%s: %d dark, %d late, %d garbled, %d stray scan lines; first: %s"
                                      % (what, r["dark"], r["late"], r["garbled"], r["stray"], r["first"]))
         self.dumped = dumps
+        if self.codes is not None:
+            for d in dumps:
+                self.codes_seen |= set(ord(ch) for r in self.decode(d)[1] for ch in r if ord(ch) >= 128)
+            bad = sorted(c for c in self.codes_seen if c > b.last_glyph or c not in self.codes)
+            if bad:
+                self.failures.append("the screen showed the codes %s; the graphics characters are 128..%d, and "
+                                     "this program should show only %s" % (bad, b.last_glyph, sorted(self.codes)))
         res = Result(text, flash, b)
+        if self.codes is not None and res.flash:
+            ug = user_glyphs(res.flash, b)
+            none = sorted(c for c in self.codes_seen if c >= USER_FIRST and
+                          ug[8 * (c - USER_FIRST):8 * (c - USER_FIRST) + 8] == b"\xff" * 8)
+            if none:
+                self.failures.append("the screen showed the user's characters %s, which have no shape in "
+                                     "flash (GLYPH!)" % none)
         for fn in self.final:
             err = fn(res)
             if err:
@@ -466,10 +567,10 @@ class Result:
     def chain(self):
         """Walk the blocks as FSCAN does: list of (address, next, last, dp, boot)."""
         s = self.b.syms
-        p, out = s["CTOP"], []
-        while True:
+        p, out = self.b.ftop, []
+        while p < s["Flash_end"]:
             n = self.h(p)
-            if n == 0 and p < s["Flash_end"]:       # a seal: on at the next page
+            if n == 0:                              # a seal: on at the next page
                 p = (p | 63) + 1
                 continue
             if not (p < n <= s["Flash_end"]) or n & 3:
@@ -501,6 +602,17 @@ class Result:
     def blank_from(self, a):
         return all(b == 0xFF for b in self.flash[a:])
 
+    def ident(self, upto=None):
+        """(name, version) as tools/imageid.py reads them; upto: of the
+        image as it was when the flash was used up to there (for a run
+        that only added blocks)."""
+        im = self.flash if upto is None else self.flash[:upto] + b"\xff" * (len(self.flash) - upto)
+        crc, a, name, version = imageid.identify(im)
+        if a != self.b.syms["CTOP"]:
+            raise Failed("imageid.py finds the end of the kernel at %s, it is 0x%04x"
+                         % ("0x%04x" % a if a else "no address", self.b.syms["CTOP"]))
+        return name, version
+
 
 # ---------------------------------------------------------------- scenarios
 def flash_clean(res):
@@ -513,8 +625,15 @@ def flash_clean(res):
         return "%d writes to flash cells that were not erased" % res.nonerased
     try:
         res.words()
+        name, version = res.ident()
     except Failed as e:
         return str(e)
+    if kernel_changed(res.flash, res.b):
+        return "the kernel's part of the flash has changed"
+    if name is None:
+        return "the name field holds something that is not a name"
+    if version != len(blocks):
+        return "imageid.py counts %d blocks, the chain has %d" % (version, len(blocks))
     return None
 
 
@@ -745,7 +864,7 @@ def sc_errors(b, nostall=False):
     s.t(": f1 %d for -1 , next ;" % ((sy["RDICT_SIZE"] - 16) // 4 - 1))
     s.t("save", "ok", extra=60)
     block = 8 + sy["RDICT_SIZE"] - 4                        # a block that fills the RAM dictionary
-    room = sy["Flash_end"] - sy["CTOP"] - 8 - 30             # after f1's block
+    room = sy["Flash_end"] - b.ftop - 8 - 30                 # after f1's block
     n = 0
     while room >= block:
         n += 1
@@ -826,7 +945,7 @@ def sc_turnkey(b, nostall=False):
     s.t("more .", "5 ok", check=lambda v, rows: seen.update(fcp=v["FCP"]))
     s.t("factory-reset", None, extra=600)
     s.look("after FACTORY-RESET", lambda v, rows: None
-           if "eForth" in rows[1] and v["FCP"] == sy["CTOP"] and v["LAST"] == sy["KLAST"]
+           if "eForth" in rows[1] and v["FCP"] == b.ftop and v["LAST"] == sy["KLAST"]
            else "FACTORY-RESET: no banner, or saved words still there")
     s.t("app", "app?")
     s.t(": anew 8 ; save anew .", "8 ok", extra=100)
@@ -879,6 +998,204 @@ def sc_marker(b, nostall=False):
     s.final.append(expect_words(["n1", "kv", "keep"]))
     s.final.append(lambda r: None if 0 < r.erases <= 8 else "%s page erases for two markers" % r.erases)
     return s
+
+
+class Stages(Session):
+    """Sessions run one after the other.  Each starts, from power on, with
+    the flash that the one before has left; so the flash can be looked at
+    after every step (the final checks of each stage)."""
+
+    def __init__(self, build, name, nostall=False):
+        Session.__init__(self, build, name, nostall)
+        self.stages = []
+
+    def stage(self):
+        load = os.path.join(self.b.out, self.stages[-1].name + ".flash") if self.stages else None
+        s = Session(self.b, "%s%d" % (self.name.split("-")[0], len(self.stages)), self.nostall, load=load)
+        self.stages.append(s)
+        return s
+
+    def run(self, extra_args=()):
+        for k, x in enumerate(self.stages):
+            x.run()
+            self.failures += ["(stage %d) %s" % (k, f) for f in x.failures]
+            self.checks += x.checks
+            self.now += x.now
+            self.result = x.result
+            if x.failures:
+                break
+        return self
+
+
+def sc_title(b, nostall=False):
+    """The name and the version of the program in flash, read the way a
+    programmer reads them (tools/imageid.py): the mark below CTOP, TITLE,
+    a name can be given once, it stays through resets, SAVE, APP! and a
+    marker, every block is one version more, FACTORY-RESET takes the name
+    away; EMPTY does not touch the flash."""
+    sy = b.syms
+    ctop, ftop = sy["CTOP"], b.ftop
+    blank = b.kernel + b"\xff" * (sy["Flash_end"] - len(b.kernel))
+    c = Stages(b, "title", nostall)
+
+    # the image as built
+    try:
+        with open(os.path.join(b.dir, "forth-16k.bin"), "rb") as f:
+            built = f.read()
+    except OSError as e:
+        built = b""
+        c.failures.append("forth-16k.bin: %s" % e)
+    if len(b.kernel) != ctop or ctop & 63 or b.kernel[-4:] != imageid.MAGIC:
+        c.failures.append("the kernel does not end with %r at CTOP - 4" % imageid.MAGIC)
+    if built != blank:
+        c.failures.append("forth-16k.bin is not the kernel and blank flash behind it")
+    if imageid.identify(built)[1:] != (ctop, "", 0) or imageid.identify(b.kernel)[1:] != (ctop, "", 0):
+        c.failures.append("imageid.py: a fresh image should have CTOP 0x%04x, no name and version 0; it has %r"
+                          % (ctop, imageid.identify(built)[1:]))
+    if imageid.identify(built[:ctop - 1] + b"0" + built[ctop:])[1] is not None:
+        c.failures.append("imageid.py takes an image without the mark for one of this Forth")
+
+    def named(name, version):
+        def fn(res):
+            try:
+                got = res.ident()
+            except Failed as e:
+                return str(e)
+            if got != (name, version):
+                return "name and version are %r, expected %r" % (got, (name, version))
+            want = name.encode("ascii").ljust(imageid.NAME, b"\xff")
+            if res.flash[ctop:ftop] != want:
+                return "the name field holds %r" % res.flash[ctop:ftop]
+            if kernel_changed(res.flash, b):
+                return "the kernel's part of the flash has changed"
+        return fn
+
+    def same(as_, what):
+        """Nothing was written: the flash is that of another stage (or a
+        given image)."""
+        def fn(res):
+            if res.prog16 or res.erases:
+                return "%s: %d flash writes, %d page erases" % (what, res.prog16, res.erases)
+            if res.flash != (as_ if isinstance(as_, bytes) else as_.result.flash):
+                return "%s: the flash has changed" % what
+        return fn
+
+    def banner(s, what):
+        s.look(what, lambda v, rows: None if "eForth" in rows[1] and v["FCP"] == ftop
+               and v["LAST"] == sy["KLAST"] else "%s: no banner, or saved words" % what)
+
+    # 0: a fresh chip.  TITLE without a name does nothing.
+    s = c.stage()
+    banner(s, "a fresh chip")
+    s.t("title", "ok", extra=60)
+    s.t("1 2 + .", "3 ok")
+    s.final += [named("", 0), same(blank, "TITLE without a name")]
+
+    # 1: a name can be given after a SAVE too; HERE is odd meanwhile
+    s = c.stage()
+    s.t(": w1 1 ; save", "ok", extra=100)
+    s.t("1 allot here 1 and .", "1 ok")
+    s.t("title Kit+1", "ok", extra=80)
+    s.now += 60
+    s.snap(True, "after TITLE")
+    s.t("-1 allot w1 . depth .", "1 0 ok")
+    s.final += [named("Kit+1", 1), flash_clean, expect_erases(0)]
+    first = s
+
+    # 2: once only.  The name that is there is shown, nothing is written.
+    s = c.stage()
+    s.t("title other", "Kit+1 is set")
+    s.t("depth .", "0 ok")
+    s.t("title", "Kit+1 is set")
+    s.t(": t2 title ; t2 zz", "Kit+1 is set")
+    s.t("empty w1 .", "1 ok")
+    s.reset()
+    s.t("title x", "Kit+1 is set")
+    s.final += [named("Kit+1", 1), same(first, "a second TITLE")]
+
+    # 3: every SAVE and every APP! is one version more
+    s = c.stage()
+    ends = []
+    note = lambda v, rows: ends.append(v["FCP"])
+    s.t(": w2 w1 1+ ; save", "ok", extra=100, check=note)
+    s.t(": w3 3 ; save", "ok", extra=100, check=note)
+    s.t("' w3 app!", "ok", extra=60, check=note)
+    s.t("' hi app!", "ok", extra=60, check=note)
+    s.t("w2 . w3 .", "2 3 ok")
+
+    def versions(res):
+        try:
+            got = [res.ident(upto=a) for a in ends]
+        except Failed as e:
+            return str(e)
+        if got != [("Kit+1", 2 + k) for k in range(4)]:
+            return "name and version after SAVE, SAVE, APP!, APP! are %r" % got
+    s.final += [versions, named("Kit+1", 5), flash_clean, expect_erases(0)]
+
+    # 4, 5: a marker takes versions back, the name stays
+    s = c.stage()
+    s.t("marker m1", "ok", extra=60)
+    s.t(": w4 4 ; save", "ok", extra=100)
+    s.t(": w5 w4 1+ ; save w5 .", "5 ok", extra=100)
+    s.final += [named("Kit+1", 7), flash_clean]
+    s = c.stage()
+    s.t("m1", "ok", extra=250)
+    s.t("w4", "w4?")
+    s.t("w3 . w2 .", "3 2 ok")
+    s.final += [named("Kit+1", 5), flash_clean,
+                lambda r: None if r.erases else "the marker erased no page"]
+    forgot = s
+
+    # 6: EMPTY forgets what is in RAM; the flash is not its business
+    s = c.stage()
+    s.t(": tmp 9 ; tmp . empty", "9 ok")
+    s.t("tmp", "tmp?")
+    s.t("w3 .", "3 ok")
+    s.final += [named("Kit+1", 5), same(forgot, "EMPTY")]
+
+    # 7: FACTORY-RESET takes the name with the words
+    s = c.stage()
+    s.t("factory-reset", None, extra=600)
+    banner(s, "after FACTORY-RESET")
+    s.t("w1", "w1?")
+    s.final += [named("", 0), lambda r: None if r.flash == blank else "the flash is not as built"]
+
+    # 8, 9: 16 characters; and a marker as the first thing saved: its
+    # block is not the name's page, forgetting it leaves the name
+    long = "ABCDEFGHIJKLMNOP"
+    s = c.stage()
+    s.t("title " + long, "ok", extra=100)
+    s.t("marker m0", "ok", extra=60, check=lambda v, rows: None if v["FCP"] == ctop + 64
+        else "after MARKER the next block should begin the page behind the name's")
+    s.t(": x1 1 ; save x1 .", "1 ok", extra=100)
+    s.final += [named(long, 1), flash_clean, expect_erases(0),
+                lambda r: None if r.chain()[0][0][0] == ctop + 64 and r.h(ftop) == 0
+                else "the marker's block is not at CTOP + 64 behind a seal"]
+    s = c.stage()
+    s.t("m0", "ok", extra=200)
+    s.t("x1", "x1?")
+    s.t("title zz", long + " is set")
+    s.final += [named(long, 0), flash_clean, expect_erases(1),
+                lambda r: None if r.h(ftop) == 0 and r.blank_from(ftop + 2) else "more than name and seal left"]
+
+    # 10: a longer name is cut to 16
+    s = c.stage()
+    s.t("factory-reset", None, extra=600)
+    banner(s, "after FACTORY-RESET")
+    s.t("title " + long + "QRS", "ok", extra=100)
+    s.t("depth .", "0 ok")
+    s.final += [named(long, 0), expect_erases(1),
+                lambda r: None if r.blank_from(ftop) else "more than the name was written"]
+
+    # 11: one character
+    s = c.stage()
+    s.t("factory-reset", None, extra=600)
+    banner(s, "after FACTORY-RESET")
+    s.t("title x", "ok", extra=60)
+    s.t("title y", "x is set")
+    s.t(": a1 1 ; save a1 .", "1 ok", extra=100)
+    s.final += [named("x", 1), flash_clean, expect_erases(1)]
+    return c
 
 
 def sc_cut(b, nostall=False, quick=False):
@@ -1048,6 +1365,12 @@ def sc_cut_ops(b, nostall=False):
             Cuts(b, "cut-cleanup", cleanup, kept=kept, nostall=nostall)]
 
 
+# What a listing shows at the start of the bottom row while it waits for a
+# key because the screen is full: an arrow down, character 127 (sc_gfx
+# checks that the font has it there).
+MORE = chr(127)
+
+
 def sc_words(b, nostall=False):
     """WORDS and DUMP on the narrow screen."""
     s = Session(b, "words")
@@ -1056,8 +1379,8 @@ def sc_words(b, nostall=False):
     def full(v, rows):
         if not all(r.startswith(" ") and r.strip() and r[-1] == " " for r in rows[1:b.rows - 1]):
             return "WORDS: a name was split at the margin, or the page is not full"
-        if rows[0].strip() != "words" or rows[b.rows - 1].strip() or v["row"] != b.rows - 1:
-            return "WORDS did not stop when the screen was full"
+        if rows[0].strip() != "words" or rows[b.rows - 1].rstrip() != MORE or v["row"] != b.rows - 1:
+            return "WORDS did not stop when the screen was full, with an arrow in the bottom row"
         if not rows[1].startswith(" zz COLD"):
             return "WORDS does not start with the newest word"
     def dumped(v, rows):
@@ -1068,8 +1391,12 @@ def sc_words(b, nostall=False):
     s.page()
     s.t("words", None, extra=300, check=full)
     s.keys("x")
-    s.look("WORDS, second page", lambda v, rows: None if v["row"] == b.rows - 1 and
-           not rows[b.rows - 1].strip() and "zz" not in rows[1] else "no second page", wait=300)
+    # (the second page is the last one in some builds: then there is no
+    # arrow, but an ok)
+    s.look("WORDS, second page", lambda v, rows: None if v["row"] == b.rows - 1 and "zz" not in rows[1] and
+           MORE not in "".join(rows[:b.rows - 1]) and
+           (rows[b.rows - 1].rstrip() == MORE or rows[b.rows - 2].strip() == "ok" and not rows[b.rows - 1].strip())
+           else "no second page, or the arrow of the first one is still there", wait=300)
     s.keys("\\e")
     s.t("1 .", "1 ok", extra=100)                            # Esc ended the listing
     s.page()
@@ -1306,7 +1633,7 @@ def sc_see_misc(b):
     # a word that a newer one hides is shown by its address; ICREATE and
     # MARKER words
     s.page()
-    s.t(": cube dup sq * ; 5 constant sq see cube", "reDef sq : cube DUP &$%X * ; ok" % (b.syms["CTOP"] + 16),
+    s.t(": cube dup sq * ; 5 constant sq see cube", "reDef sq : cube DUP &$%X * ; ok" % (b.ftop + 16),
         extra=60, shown=": cube dup sq * ; 5 constant sq see cube")
     s.t("empty marker m1 icreate tb 1 , see m1 see tb", "MARKER m1 ICREATE tb 1 H, 0 H, ok", extra=60)
     s.t("empty depth .", "0 ok")
@@ -1321,13 +1648,14 @@ def sc_see_misc(b):
     s.page()
 
     def stopped(v, rows):
-        if v["row"] != b.rows - 1 or rows[b.rows - 1].strip() or rows[b.rows - 2].strip() != long:
-            return "SEE did not stop when the screen was full"
+        if v["row"] != b.rows - 1 or rows[b.rows - 1].rstrip() != MORE or rows[b.rows - 2].strip() != long:
+            return "SEE did not stop when the screen was full, with an arrow in the bottom row"
     s.keys("see big\\r")
     s.look("SEE, screen full", stopped, wait=250)
     s.keys("x")
     s.look("SEE, the rest", lambda v, rows: None
-           if squeeze("".join(rows)).endswith(long + ";ok") else "SEE did not go on after a key", wait=150)
+           if squeeze("".join(rows)).endswith(long + ";ok") and MORE not in "".join(rows)
+           else "SEE did not go on after a key, or left its arrow", wait=150)
     s.page()
     s.keys("see big\\r")
     s.now += 250
@@ -1396,9 +1724,10 @@ ANS_NAMES = """
 """.split()
 OTHER_NAMES = """
  $" ?KEY AFT APP! ARSHIFT BEEP BIC BINARY BIS BIT C,FLUSH C,INIT C@SIGNED COLD CP CURSOR DP EMPTY
- END-CODE ENDIF FACTORY-RESET FAST FOR H! H, H@ H@SIGNED HI I! ICREATE IERASE LIST NEXT NOT RESET
+ END-CODE ENDIF FACTORY-RESET FAST FOR GLYPH! GLYPH@ H! H, H@ H@SIGNED HI I! ICREATE IERASE LIST
+ NEXT NOT RESET
  RND
- SAVE SCR SLOW U/MOD eForth
+ SAVE SCR SLOW TITLE U/MOD eForth
 """.split()
 # The names that this version took away (build/manual/removed-names.txt).
 REMOVED_NAMES = ["@EXECUTE", "HALIGNED", "'BOOT", "DIGIT", "EXTRACT", "DIGIT?", "NUMBER?", "TOKEN",
@@ -1528,6 +1857,10 @@ def sc_byaddr(b, nostall=False):
               ": t3 [ ' dup compile, %s compile, ' t1 compile, ] ;" % p2[1:]]
 
     def seen(want):
+        # (helpers.txt has four digits, SEE prints an address below
+        # $1000 with three: both forms can be typed)
+        want = re.sub(r"&\$0+(?=[0-9A-F])", "&$", want)
+
         def fn(v, rows):
             got = see_text(rows)
             if got != want:
@@ -1581,45 +1914,74 @@ def sc_byaddr(b, nostall=False):
 
 # ------------------------------------------------------ graphics and buzzer
 def sc_gfx(b, nostall=False):
-    """Character codes 0x80..0xBF: EMIT, the picture, the cursor, scrolling."""
+    """The graphics characters, 0x80 .. 0x9F: EMIT, the picture, the
+    cursor, scrolling.  EMIT shows nothing for the codes above them.  The
+    quarter blocks in the image are those of the generator
+    (../term/tools/mkgfx.py); the 16 characters behind them are the
+    user's, erased flash in the image as built, so each shows as a full
+    block here.  Character 127 is the arrow of the listings: EMIT shows
+    it, and it does not get in the way of typing and Backspace."""
     s = Session(b, "gfx")
+    count = b.syms["TERM_GFX_N"] + b.syms["TERM_USR_N"]
     n = 2 if b.cols >= 27 else 1                    # blanks between the glyphs of the chart
     head = " " * (3 + n) + (" " * n).join("01234567")
-    want = [" %X" % (128 + 8 * k) + "".join(" " * n + chr(128 + 8 * k + i) for i in range(8))
-            for k in range(8)]
+    # the chart word emits 8 codes in each of 6 rows, 128..175: the last
+    # row ends after the last character that there is
+    want = [(" %X" % (128 + 8 * k) + "".join(" " * n + (chr(128 + 8 * k + i) if 8 * k + i < count else "")
+                                             for i in range(8))).rstrip() for k in range(6)]
+    shapes = mkgfx.glyphs()
+    if (count != len(shapes) + USER_N or b.last_glyph != 127 + count or USER_FIRST != 128 + len(shapes)
+            or b.uglyph & 63 or b.font & 63):
+        s.failures.append("test: %d graphics characters in the build, of them %d in mkgfx.py and %d the "
+                          "user's, which should be two flash pages at 0x%04x"
+                          % (count, len(shapes), USER_N, b.uglyph))
+    if b.sim.font[768:] != b"".join(mkgfx.font_bytes(rows) for _, rows in shapes) + b"\xff" * 8 * USER_N:
+        s.failures.append("behind the ASCII font the image should have the quarter blocks of mkgfx.py "
+                          "and 128 bytes of erased flash")
+    if b.sim.font[8 * (ord(MORE) - 32):768] != mkgfx.font_bytes(mkgfx.ARROW_DOWN):
+        s.failures.append("the glyph of character %d is not the arrow down of mkgfx.py" % ord(MORE))
 
     def chart(v, rows):
         text = [r.rstrip() for r in rows]
-        for k in range(18):
-            w = head if k == 0 else want[k // 2 - 1].rstrip() if k % 2 == 0 else ""
-            if k < 16 and text[k] != w:
+        for k in range(16):
+            w = head if k == 0 else want[k // 2 - 1] if k % 2 == 0 and k <= 12 else ""
+            if text[k] != w:
                 return "row %d is %r, expected %r" % (k, text[k], w)
         if (v["row"], v["col"]) != (4, 3 + n):
             return "cursor at row %d, column %d, expected on the first glyph of row 4" % (v["row"], v["col"])
 
     def scrolled(v, rows):
         text = [r.rstrip() for r in rows]
-        if want[4].rstrip() not in text:
+        if want[4] not in text:
             return "the chart row of 0xA0 is not on the screen any more"
-        k = text.index(want[4].rstrip())
-        if k >= 9 or text[k:k + 7:2] != [w.rstrip() for w in want[4:8]]:
+        k = text.index(want[4])
+        if k >= 9 or any(text[k - 2 * (4 - j)] != want[j] for j in range(6) if k - 2 * (4 - j) >= 0):
             return "the chart did not scroll in one piece (row of 0xA0 now in row %d)" % k
 
     s.t(': chart page ." %s"' % head, "")
-    s.t("8 0 do cr cr i 8 * 128 + dup hex .", "")
+    s.t("6 0 do cr cr i 8 * 128 + dup hex .", "")
     s.t("decimal 8 0 do %sdup i + emit loop" % ("space " * n), "")
     s.t("drop loop ;")
     # the chart, then the cursor parked on a glyph until a key comes
     s.keys("chart %d 4 at-xy key drop 0 17 at-xy\\r" % (3 + n))
     s.now += 900
     s.look("chart", chart)
-    pic = s.picture("chart of the 64 graphics characters")
+    pic = s.picture("chart of the %d graphics characters" % count)
     s.keys(" ")
     s.now += 60
-    s.t("192 emit 255 emit 321 emit", "A ok")       # 0xC0.. are ignored; 0x141 is A
+    # the first code without a glyph, the cursor keys' codes and 0xFF are
+    # ignored; 0x141 is A
+    s.t("%d emit 192 emit 201 emit 255 emit 321 emit" % (128 + count), "A ok")
     s.t("cr cr cr")
     s.look("three more lines", scrolled)
     s.picture("chart, scrolled")
+    # the arrow: EMIT shows it (the picture is held against the font),
+    # Backspace goes over it like over any character, and a line typed
+    # after it is taken as ever
+    s.page()
+    s.t("127 emit 126 emit 127 emit", MORE + "~" + MORE + " ok")
+    s.picture("the arrow, character 127")
+    s.edit("127 emit 8 emit 66 emix\\bt 1 2x\\b3 + .", "127 emit 8 emit 66 emit 1 23 + .", "B24 ok")
 
     def keep(res):
         if b.default and os.path.exists(pic) and not s.failures:
@@ -1627,6 +1989,200 @@ def sc_gfx(b, nostall=False):
             shutil.copyfile(pic, os.path.join(b.manual, "gfx-chart.png"))
     s.final.append(keep)
     return s
+
+
+def glyph_store(ug, c, rows):
+    """What GLYPH! does to the 128 bytes ug of the user's characters:
+    returns (cells programmed, pages erased).  The same shape again:
+    nothing.  A place that is blank is programmed as it is.  Else the
+    page is erased and written again; cells that stay 0xFFFF are never
+    programmed."""
+    new, o = glyph_bytes(rows), 8 * (c - USER_FIRST)
+    old = bytes(ug[o:o + 8])
+    if old == new:
+        return 0, 0
+    page = o & ~63
+    want = bytearray(ug[page:page + 64])
+    want[o - page:o - page + 8] = new
+    erase = old != b"\xff" * 8
+    have = bytearray(b"\xff" * 64) if erase else bytearray(ug[page:page + 64])
+    cells = sum(1 for h in range(0, 64, 2) if have[h:h + 2] == b"\xff\xff" and want[h:h + 2] != b"\xff\xff")
+    ug[page:page + 64] = want
+    return cells, int(erase)
+
+
+def sc_glyph(b, nostall=False):
+    """The user's characters, 144..159: GLYPH! writes a shape into the two
+    flash pages that are theirs, GLYPH@ reads the shape of any character.
+    Stage by stage, with a look at the flash and at the simulator's count
+    of flash writes after each: a new shape, the same shape again (no
+    write), another shape for a character that has one (the other seven
+    of its page stay), both pages, wrong codes, rows of more than 8 bits,
+    the picture, SAVE, a marker, EMPTY and a reset (the shapes stay),
+    FACTORY-RESET (they go)."""
+    c = Stages(b, "glyph", nostall)
+    ug = bytearray(b"\xff" * 8 * USER_N)            # the user's characters, as they should be
+    blank = b.kernel + b"\xff" * (b.syms["Flash_end"] - len(b.kernel))
+    font, sy = b.sim.font, b.syms
+    wide = 10 if b.cols >= 27 else 8                # an input line for the narrow screen too
+
+    def define(s, code, rows, count, how=None, out="0 ok"):
+        """Type rows and code GLYPH! (in decimal, or as how says), with
+        DEPTH . behind it; adds what that should write to count."""
+        w, e = glyph_store(ug, code, rows)
+        count[0] += w
+        count[1] += e
+        nums = [how(r) for r in rows] if how else ["%d" % r for r in rows]
+        s.t(" ".join(nums[:4]), "ok")
+        s.t(" ".join(nums[4:]), "ok")
+        s.t("decimal %d glyph! depth ." % code, out, extra=150)
+
+    def flash_is(count, what):
+        want = bytes(ug)
+
+        def fn(res):
+            got = user_glyphs(res.flash, b)
+            bad = [USER_FIRST + k for k in range(USER_N) if got[8 * k:8 * k + 8] != want[8 * k:8 * k + 8]]
+            if bad:
+                return "%s: the characters %s are not as they should be in flash (%d is %s, expected %s)" % (
+                    what, bad, bad[0], got[8 * (bad[0] - USER_FIRST):][:8].hex(),
+                    want[8 * (bad[0] - USER_FIRST):][:8].hex())
+            if count is not None and (res.prog16, res.erases) != tuple(count):
+                return "%s: %d flash writes and %d page erases, expected %d and %d" % (
+                    what, res.prog16, res.erases, count[0], count[1])
+        return fn
+
+    def rows_of(code):
+        """What GLYPH@ should give for a character."""
+        if code >= USER_FIRST:
+            return glyph_rows(ug[8 * (code - USER_FIRST):8 * (code - USER_FIRST) + 8])
+        return glyph_rows(font[8 * (code - 32):8 * (code - 32) + 8])
+
+    def fetch(s, code):
+        s.t("%d glyph@ .s" % code, " ".join("%d" % r for r in rows_of(code)) + " <sp ok")
+        s.t("2drop 2drop 2drop 2drop depth .", "0 ok")
+
+    ball = [0x3C, 0x7E, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C]
+    arrow = [0x08, 0x0C, 0xFE, 0xFF, 0xFE, 0x0C, 0x08, 0x00]       # not the same from left and right
+    step = [0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0x01]
+
+    # 0: a fresh chip.  Two new shapes, one typed in binary; rows of more
+    # than 8 bits; wrong codes.  The picture shows them, and a full block
+    # for a character that has no shape yet.
+    s = c.stage()
+    n0 = [0, 0]
+    s.t("binary", "ok")
+    define(s, 150, arrow, n0, how=lambda r: "{:08b}".format(r), out="0 ok")
+    s.t("decimal", "ok")
+    define(s, 146, ball, n0)
+    wide_rows = [0x181, -1, 0x1FF, 0, 256, 0xF0F, 0x3C + 0x10000, 1]
+    define(s, 159, wide_rows, n0)
+    for bad in (143, 160, 0, -1, 127):
+        s.t("1 2 3 4 5 6 7 8 %d glyph!" % bad, "glyph?", extra=60)
+        s.t("depth .", "0 ok")                      # the stack is cleared, as after any error
+    s.page()
+    s.t("150 emit 146 emit 159 emit 144 emit 143 emit 65 emit", "".join(map(chr, (150, 146, 159, 144, 143))) + "A ok")
+    s.picture("two shapes, rows cut to 8 bits, a character without a shape")
+    if glyph_bytes(arrow) != bytes([0x10, 0x30, 0x7F, 0xFF, 0x7F, 0x30, 0x10, 0x00]):
+        s.failures.append("test: the table should hold a row with its bits in reverse order")
+    s.final += [flash_is(n0, "new shapes"), flash_clean]
+
+    # 1: the same shapes again write nothing; GLYPH@ gives back what
+    # GLYPH! took (8 bits of a row), reads letters, the arrow and the
+    # quarter blocks, and refuses codes that have no shape.  The shapes
+    # are still there after the power was off.
+    s = c.stage()
+    n1 = [0, 0]
+    define(s, 150, arrow, n1)
+    define(s, 146, ball, n1)
+    s.page()
+    for code in (150, 159, 65, 127, 140, 137, 32, 145):
+        fetch(s, code)
+        s.page()
+    if rows_of(140) != mkgfx.forth_rows(mkgfx.quadrant(12)) or rows_of(127) != mkgfx.forth_rows(mkgfx.ARROW_DOWN) \
+            or rows_of(65)[0] != 0x7C:
+        s.failures.append("test: the font of the image is not what the test takes it for")
+    for bad in (31, 160, -1, 255):
+        s.t("%d glyph@" % bad, "glyph?", extra=60)
+        s.t("depth .", "0 ok")
+    s.t("150 emit 146 emit", chr(150) + chr(146) + " ok")
+    s.picture("the shapes after a power cycle")
+    s.final += [flash_is(n1, "the same shapes again"),
+                lambda res: None if res.flash == c.stages[0].result.flash else "the flash has changed"]
+
+    # 2: both pages; another shape for a character that has one, in each
+    # page: the page is erased once and the other characters of it stay.
+    # A copy (GLYPH@ GLYPH!).  GLYPH! needs no room in the RAM dictionary
+    # (it borrows the line buffers while the screen is off): words in RAM
+    # are not touched, they run and are saved as ever.
+    s = c.stage()
+    n2 = [0, 0]
+    s.t(": w1 150 emit 146 emit ;")
+    body = "1 drop " * wide
+    for k in range(6):
+        s.t(": f%d %s;" % (k, body))
+    s.look("the RAM dictionary", lambda v, rows: None if v["CP"] - sy["RDICT"] > sy["RDICT_SIZE"] // 3
+           else "test: a third of the RAM dictionary should be in use here")
+    define(s, 144, step, n2)
+    define(s, 151, ball, n2)
+    define(s, 152, step, n2)
+    define(s, 158, arrow, n2)
+    s.page()
+    define(s, 150, step, n2)                        # page 0: one erase, 144 146 150 151 written
+    define(s, 159, ball, n2)                        # page 1: one erase, 152 158 159 written
+    w, e = glyph_store(ug, 153, rows_of(140))
+    n2[0] += w
+    s.t("140 glyph@ 153 glyph! depth .", "0 ok", extra=150)
+    s.t("150 glyph@ 150 glyph! depth .", "0 ok", extra=150)   # a copy onto itself: nothing
+    s.page()
+    s.t("w1 f0 f5 depth .", chr(150) + chr(146) + "0 ok")
+    s.t("save", "ok", extra=1.6 * b.syms["RDICT_SIZE"])
+    s.t("w1 f0 f5 depth .", chr(150) + chr(146) + "0 ok")
+    s.final += [flash_is(None, "both pages, new shapes for old"), flash_clean,
+                lambda res: None if res.erases == n2[1] == 2 else "%d page erases, expected 2" % res.erases]
+
+    # 3: a marker and EMPTY leave the shapes alone, FACTORY-RESET does
+    # not: it erases the two pages with the saved words.
+    s = c.stage()
+    s.t("marker m1 : w2 153 emit ; save", "ok", extra=200)
+    s.t("w1 w2", chr(150) + chr(146) + chr(153) + " ok")
+    s.picture("shapes of both pages, after SAVE and a power cycle")
+    s.t("m1", "ok", extra=250)
+    s.t(": w3 ; empty w1", chr(150) + chr(146) + " ok")
+    fetch(s, 150)
+    fetch(s, 153)
+    s.final += [flash_is(None, "marker and EMPTY"), flash_clean]
+    s = c.stage()
+    s.t("factory-reset", None, extra=600)
+    s.look("after FACTORY-RESET", lambda v, rows: None if "eForth" in rows[1] else "no banner")
+    for k in range(len(ug)):
+        ug[k] = 0xFF
+    fetch(s, 150)
+    s.t("150 emit", chr(150) + " ok")
+    s.picture("after FACTORY-RESET: a full block again")
+    s.final += [lambda res: None if res.flash == blank else "FACTORY-RESET: the flash is not as built",
+                lambda res: None if res.erases >= 3 else "FACTORY-RESET: %d page erases, expected the two "
+                "pages of the user's characters and those of the saved words" % res.erases]
+
+    # 5: too few rows on the stack: the error of any word that takes more
+    # than there is.  The character has got a shape of what lies beyond
+    # the stack by then, but nothing else is written; inside a word, and
+    # with the screen off (FAST), GLYPH! works as at the prompt.
+    s = c.stage()
+    s.deep = True                                   # (it takes 5 cells from beyond the data stack and
+    s.t("1 2 3 150 glyph!", "underflow", extra=150)  # leaves 2 there, in the far end of the return stack)
+    s.t("1 2 + . depth .", "3 0 ok")
+    s.t(": t 8 0 do i loop 151 glyph! ; fast t slow depth .", "0 ok", extra=200)
+    s.t("151 emit", chr(151) + " ok")
+    s.picture("a shape made by a word, with the screen off")
+
+    def only(res):
+        got = user_glyphs(res.flash, b)
+        if got[8 * 7:8 * 8] != glyph_bytes(range(8)) or any(
+                got[8 * k:8 * k + 8] != b"\xff" * 8 for k in range(USER_N) if k not in (6, 7)):
+            return "after an underflow in 150 GLYPH! and a shape for 151: other characters changed, or 151 is wrong"
+    s.final += [only, flash_clean, expect_erases(0)]
+    return c
 
 
 def sc_scratch(b, nostall=False):
@@ -2034,6 +2590,18 @@ def sc_beep(b, nostall=False):
 
 
 # -------------------------------------------------------------------- games
+# Words of the games' files that are there only to make the shapes: the
+# file itself throws them away again (EMPTY), they are never saved.
+THROWN = {"paddle.fth": ["HALF", "DOTS"]}
+
+
+def glyph_ms(line):
+    """Time for the flash writes of the GLYPH! in a typed line: up to a
+    page erase and 32 cells each (DOTS of paddle.fth runs it 16 times)."""
+    w = line.upper().split()
+    return 110 * (w.count("GLYPH!") + 16 * w.count("DOTS"))
+
+
 def fth_lines(name):
     """The lines of a source file in ../examples that a user types in: all
     but the empty ones and the comments."""
@@ -2097,8 +2665,8 @@ class Typed(Session):
                 self.look("before SAVE", before)
                 self.t(line, "ok", extra=1.6 * sy["RDICT_SIZE"], check=after)
             else:
-                self.t(line, "" if inside else "ok", blind=inside, extra=12 * len(w) + 2 * len(line),
-                       check=made)
+                self.t(line, "" if inside else "ok", blind=inside,
+                       extra=12 * len(w) + 2 * len(line) + (0 if inside else glyph_ms(line)), check=made)
 
     def summary(self, dp0):
         return "%s; in all %d bytes of flash, %d of data space" % (
@@ -2115,6 +2683,12 @@ class Game(Session):
         Session.__init__(self, build, name)
         self.kit = Typed(build, name + "-kit", "gamekit.fth")
         self.typing = Typed(build, name + "-typed", source, load=os.path.join(build.out, name + "-kit.flash"))
+        # the file gives the user's characters the shapes it draws with,
+        # and only its saved words are left of it
+        self.typing.final.append(expect_glyphs(source.split(".")[0]))
+        self.typing.final.append(lambda res: None if not set(res.words()) & set(THROWN.get(source, []))
+                                 else "a helper word of %s was saved" % source)
+        self.typing.final.append(flash_clean)
         self.play = Session(build, name + "-play", load=os.path.join(build.out, name + "-typed.flash"),
                             to=build.syms["VTOP"])
         self.play.pins = True
@@ -2136,22 +2710,139 @@ def cells_with(rows, code):
     return [(x, y) for y, r in enumerate(rows) for x, ch in enumerate(r) if ord(ch) == code]
 
 
+def paddle_vars(b, v):
+    """The cells of the bat-and-ball game, read from a dump: G of
+    gamekit.fth (for each player the top point row of that bat, the points
+    it has still to go, the score) and T are the first of the data space,
+    BX BY DX DY of paddle.fth come next."""
+    a, d = v["mem"]
+    o = b.syms["DPP"] - a
+    n = [int.from_bytes(d[o + 4 * k:o + 4 * k + 4], "little", signed=True) for k in range(11)]
+    return {"pos": n[0:2], "dir": n[2:4], "pts": n[4:6], "t": n[6],
+            "bx": n[7], "by": n[8], "dx": n[9], "dy": n[10]}
+
+
+# The bat-and-ball game draws with points, four to a character cell: the
+# characters 128..143 are a cell's four quarters, 128 + 1 (upper left) + 2
+# (upper right) + 4 (lower left) + 8 (lower right).  144..159 are the same
+# with round dots for the quarters: the cell that the ball is in.
+PADDLE_NET = set((30, y) for y in range(5, 34, 2))
+
+# The graphics characters that each game shows (its sources say which):
+# every code from 128 on that a test finds on a game's screen must be one
+# of these, and inside the range that has glyphs (Session.codes).
+# The shapes other than quarter blocks are user's characters, which each
+# game defines with GLYPH! lines in its source: SHAPE has the codes of
+# blocks.fth and trails.fth by name (from mkgfx.py, which prints those
+# lines), paddle.fth makes the 16 round dots 144..159.
+SHAPE = {}
+for _game in sorted(mkgfx.GAME_GLYPHS):
+    for _code, _key in mkgfx.GAME_GLYPHS[_game]:
+        assert SHAPE.setdefault(_key, _code) == _code, "one shape, two codes: " + _key
+GAME_CODES = {
+    "paddle": set(range(128, 160)),                 # quarter blocks, round dots
+    "blocks": set(c for c, _ in mkgfx.GAME_GLYPHS["blocks"]),   # block, box, lines and corners of the frame
+    "trails": {143} | set(c for c, _ in mkgfx.GAME_GLYPHS["trails"]),   # wall (a full block), trails, heads, cross
+}
+
+
+def game_glyphs(*games):
+    """The 128 bytes of the user's characters after the games' files were
+    typed in, one after the other, into a fresh flash."""
+    ug = bytearray(b"\xff" * 8 * USER_N)
+    for g in games:
+        if g == "paddle":
+            for m in range(16):
+                ug[8 * m:8 * m + 8] = mkgfx.font_bytes(mkgfx.dots(m))
+        else:
+            for code, key in mkgfx.GAME_GLYPHS[g]:
+                ug[8 * (code - USER_FIRST):8 * (code - USER_FIRST) + 8] = mkgfx.font_bytes(mkgfx.SHAPES[key][1])
+    return bytes(ug)
+
+
+def expect_glyphs(*games):
+    """Final check: the user's characters are those of the games."""
+    def fn(res):
+        got, want = user_glyphs(res.flash, res.b), game_glyphs(*games)
+        bad = [USER_FIRST + k for k in range(USER_N) if got[8 * k:8 * k + 8] != want[8 * k:8 * k + 8]]
+        if bad:
+            return "after %s the user's characters %s do not have the shapes that mkgfx.py draws" % (
+                " and ".join(g + ".fth" for g in games), bad)
+    return fn
+
+
+def codes_note(name, sessions):
+    seen = sorted(set(c for s in sessions for c in s.codes_seen))
+    return "  graphics characters on the screen: %s (allowed: %d of the 128..%d that have glyphs)" % (
+        " ".join("%d" % c for c in seen), len(GAME_CODES[name]), sessions[0].b.last_glyph)
+
+
+def paddle_points(rows):
+    """The lit points (x 0..61, y 4..33) of the text rows 2..16."""
+    out = set()
+    for y in range(2, 17):
+        for x, ch in enumerate(rows[y]):
+            if 128 <= ord(ch) < 160:
+                out |= set((2 * x + (k & 1), 2 * y + (k >> 1)) for k in range(4) if ord(ch) >> k & 1)
+    return out
+
+
+def paddle_round(rows, ball):
+    """None if the cell of the point ball, and no other, is shown with
+    round dots; else what is wrong."""
+    cells = [(x, y) for y in range(2, 17) for x, ch in enumerate(rows[y]) if 144 <= ord(ch) < 160]
+    if cells != [(ball[0] // 2, ball[1] // 2)]:
+        return "round dots in the cells %s, expected in the ball's alone, %s" % (
+            cells, (ball[0] // 2, ball[1] // 2))
+
+
+def paddle_bats(rows):
+    """The top point rows of the two bats as they are drawn: four points,
+    one below the other, in the point columns 3 and 58 (None: not a whole
+    bat, or other points in that column)."""
+    pts = paddle_points(rows)
+    out = []
+    for x in (3, 58):
+        col = sorted(y for px, y in pts if px == x)
+        out.append(col[0] if col and col == list(range(col[0], col[0] + 4)) else None)
+    return out
+
+
+def paddle_ball(rows, bats=None):
+    """Where the ball is drawn: the points between the bats that are not
+    as the centre line alone would have them (the ball turns its point
+    over, so on a point of the centre line it shows as a gap).  bats: the
+    top rows of the bats as they are drawn - then the ball is looked for
+    in all of the court, behind the bats too."""
+    if bats is None:
+        return sorted((set(p for p in paddle_points(rows) if 3 < p[0] < 58)) ^ PADDLE_NET)
+    drawn = set((x, y + k) for x, y in zip((3, 58), bats) for k in range(4))
+    return sorted(paddle_points(rows) ^ PADDLE_NET ^ drawn)
+
+
 def paddle_court(b):
-    """Check: the screen of PADDLE before the first serve."""
+    """Check: the screen of PADDLE before the first serve.  The ball waits
+    on the centre line, in an even point row 6..30, and will not fly level."""
     def fn(v, rows):
-        bats = cells_with(rows, 190)
-        if bats != [(1, 8), (29, 8), (1, 9), (29, 9), (1, 10), (29, 10)]:
-            return "bats at %s" % bats
-        if cells_with(rows, 166) != [(15, 9)]:
-            return "ball at %s, expected in the middle" % cells_with(rows, 166)
-        if rows[1] != chr(156) * 31 or rows[17] != chr(156) * 31:
-            return "no border lines"
-        if len(cells_with(rows, 171)) != 14 or any(x != 15 for x, y in cells_with(rows, 171)):
-            return "no net"
+        if paddle_bats(rows) != [17, 17]:
+            return "bats at point rows %s, expected both in rows 17..20:\n%s" % (
+                paddle_bats(rows), Session.show(rows))
+        ball = paddle_ball(rows)
+        if len(ball) != 1 or ball[0][0] != 30 or not 6 <= ball[0][1] <= 30 or ball[0][1] & 1:
+            return "ball at %s, expected in point column 30, an even row 6..30" % ball
+        if rows[1] != chr(140) * 31 or rows[17] != chr(131) * 31:
+            return "no walls"
+        if any(not 128 <= ord(ch) < 160 for r in rows[2:17] for ch in r):
+            return "the court is not all quarter-block characters"
+        if paddle_round(rows, ball[0]):
+            return paddle_round(rows, ball[0])
         if rows[0].split() != ["0", "0"]:
             return "score line %r" % rows[0]
         if v["mem"][1][b.syms["vid_blink"] - v["mem"][0]] != 0:
             return "cursor not hidden"
+        st = paddle_vars(b, v)
+        if (st["bx"], st["by"]) != ball[0] or st["dx"] != 1 or st["dy"] not in (-1, 1):
+            return "the game's cells do not fit the screen, or the serve is level: %s" % st
     return fn
 
 
@@ -2183,10 +2874,10 @@ def blocks_frame(b, n):
             x0 = 19 * p
             lines = [rows[0][x0:x0 + 12], rows[17][x0:x0 + 12]] + [rows[y][x0] + rows[y][x0 + 11]
                                                                    for y in range(1, 17)]
-            want = [chr(154) + chr(156) * 10 + chr(150), chr(153) + chr(156) * 10 + chr(149)] + [chr(147) * 2] * 16
+            want = [chr(SHAPE["down-right"]) + chr(SHAPE["hline"]) * 10 + chr(SHAPE["down-left"]), chr(SHAPE["up-right"]) + chr(SHAPE["hline"]) * 10 + chr(SHAPE["up-left"])] + [chr(SHAPE["vline"]) * 2] * 16
             if p < n and lines != want:
                 return "the frame of well %d is not complete" % (p + 1)
-            if p >= n and any(ord(ch) in (147, 149, 150, 153, 154, 156) for l in lines for ch in l):
+            if p >= n and any(ord(ch) in (SHAPE["vline"], SHAPE["hline"], SHAPE["down-left"], SHAPE["up-left"], SHAPE["down-right"], SHAPE["up-right"]) for l in lines for ch in l):
                 return "one player, but there is a frame for a second well"
         if rows[1][14 - n:19] .rstrip() != "NEXT":
             return "no heading NEXT in row 1, column %d" % (14 - n)
@@ -2196,81 +2887,198 @@ def blocks_frame(b, n):
 
 
 def sc_paddle(b, nostall=False):
-    """examples/paddle.fth, typed in and played by two."""
+    """examples/paddle.fth, typed in and played by two.  The serve is
+    random, so the game itself is watched for what holds whatever the
+    serve: the ball never flies level and goes a point at a time, a key
+    moves a bat one text row (two points) and no further, a ball that is
+    missed gives a point, Esc ends.  What a bat does to the ball is then
+    shown with the game's own STEP, typed at the prompt with the ball put
+    next to a bat: back from its side, back the way it came from an end
+    that it comes onto from outside (the end point or the corner next to
+    it), else on past the bat to the edge of the screen, where the point
+    is given."""
     g = Game(b, "paddle", "paddle.fth")
     s = g.play
     if b.cols != 31:
         return []                                   # the games are laid out for 31 columns
+    s.codes = GAME_CODES["paddle"]
     blink = b.syms["vid_blink"]
     start = paddle_court(b)
+    s.track = []                                    # the ball, look by look
+    s.score = []
 
-    def rally(v, rows):
-        ball = cells_with(rows, 166)
-        if len(ball) != 1 or ball[0] == (15, 9):
-            return "ball at %s: it has not moved" % ball
-        if rows[0].split() != ["0", "0"]:
-            return "score line %r" % rows[0]
+    def flight(last):
+        def fn(v, rows):
+            ball = paddle_ball(rows)
+            if len(ball) == 1:                      # (none: the look fell into a step)
+                s.track.append(ball[0])
+            if paddle_vars(b, v)["dy"] not in (-1, 1):
+                return "DY is %d: the ball flies level" % paddle_vars(b, v)["dy"]
+            if not last:
+                return None
+            steps = [(c[0] - a[0], c[1] - a[1]) for a, c in zip(s.track, s.track[1:]) if a != c]
+            if len(steps) < 3:
+                return "the ball made %d steps in 400 ms: %s" % (len(steps), s.track)
+            if any(abs(x) != 1 or abs(y) != 1 for x, y in steps):
+                return "the ball does not go one point column and one point row at a time: %s" % s.track
+        return fn
 
-    def moved(v, rows):
-        l = [y for x, y in cells_with(rows, 190) if x == 1]
-        r = [y for x, y in cells_with(rows, 190) if x == 29]
-        if l != [14, 15, 16]:
-            return "left bat in rows %s, expected at the bottom (key S)" % l
-        if len(r) != 3 or r[0] >= 8 or r[2] - r[0] != 2:
-            return "right bat in rows %s, expected above the middle (cursor up, then left)" % r
-        s.right = r
+    def bats(left, right, what):
+        def fn(v, rows):
+            st = paddle_vars(b, v)
+            if paddle_bats(rows) != [left, right] or st["pos"] != [left, right] or st["dir"] != [0, 0]:
+                return "bats drawn at point rows %s (the game's cells: %s, to go %s), expected at %s %s" % (
+                    paddle_bats(rows), st["pos"], st["dir"], [left, right], what)
+        s.look("bats " + what, fn)
 
     def points(v, rows):
         n = [int(x) for x in rows[0].split()]
-        if len(n) != 2 or min(n) < 1 or abs(n[0] - n[1]) > 1:
-            return "score line %r: with both bats out of the way each side should have scored" % rows[0]
-        r = [y for x, y in cells_with(rows, 190) if x == 29]
-        if r != s.right:
-            return "the right bat moved after its stop key: rows %s, then %s" % (s.right, r)
+        if len(n) != 2 or sum(n) < 1 or n != paddle_vars(b, v)["pts"]:
+            return "score line %r (the game's cells: %s): with the bats left alone, a ball " \
+                   "should have been missed" % (rows[0], paddle_vars(b, v)["pts"])
 
     def ended(v, rows):
         if "ok" not in rows[0]:
             return "no ok after Esc"
-        s.score = [int(x) for x in re.findall(r"\d+", rows[0])]
+        s.score = paddle_vars(b, v)["pts"]
+        if [int(x) for x in re.findall(r"\d+", rows[0])] != s.score:
+            return "score line %r, the game's cells %s" % (rows[0], s.score)
         if v["mem"][1][blink - v["mem"][0]] != 16:
             return "cursor not switched on again"
 
+    drawn = [5, 17]                                 # the bats as COURT draws them at the prompt
+
+    def step(line, what, bx, by, dx, dy, point=None):
+        """Type line (it ends with BALL STEP: draw the ball, move it) on
+        an empty court; then the ball must be at bx by, going dx dy.  The
+        line is echoed in the text rows 1 and 2, so the ball is kept
+        further down.  point: the ball is out - that player has a point
+        more and there is a new serve, towards that player."""
+        at = list(drawn)                            # (COURT comes before the line)
+        for y, p in re.findall(r"(\d+) ([01]) POS !", line):
+            drawn[int(p)] = int(y)
+
+        def fn(v, rows):
+            st = paddle_vars(b, v)
+            if "ok" not in "".join(rows[:3]):
+                return "no ok"
+            if point is not None:
+                s.score[point] += 1
+                if not 6 <= st["by"] <= 30 or st["by"] & 1 or st["dy"] not in (-1, 1) or st["t"] != 30:
+                    return "%s: no new serve (%s)" % (what, st)
+                want = (30, st["by"], 2 * point - 1, st["dy"])
+            else:
+                want = (bx, by, dx, dy)
+            if (st["bx"], st["by"], st["dx"], st["dy"]) != want or st["pts"] != s.score:
+                return "%s: ball at %d %d going %d %d, score %s; expected at %d %d going %d %d, score %s" % (
+                    (what, st["bx"], st["by"], st["dx"], st["dy"], st["pts"]) + want + (s.score,))
+            ball = [p for p in paddle_ball(rows, at) if p[1] > 5]     # (not where the line was typed)
+            if ball != [want[:2]]:
+                return "%s: ball drawn at %s, expected at %s" % (what, ball, want[:2])
+            if paddle_round(rows, want[:2]):
+                return "%s: %s" % (what, paddle_round(rows, want[:2]))
+        s.keys("court\\r")
+        s.now += 120
+        s.t(line, None, check=fn, extra=40)
+
     s.keys("paddle\\r")
+    t0 = s.now
     s.now += 500
     s.look("PADDLE", start)
     s.picture("the game before the first serve")
-    s.now += 1500                                   # the ball is on its way
+    s.now = t0 + 950                                # the ball leaves a second after the serve,
+    for k in range(20):                             # then it moves on every second tick, 66 ms or so
+        s.look("the ball on its way", flight(k == 19))
+        s.now += 20
     pic = s.picture("the game in play", moving=True)
-    s.look("the rally", rally)
-    s.now += 2500                                   # ... and has been returned by both
-    s.keys("s")                                     # left bat down, out of the way;
-    s.arrow("^")                                    # right bat up (cursor key, as I) ...
-    s.now += 60
-    s.arrow("<")                                    # ... and stop (as J)
-    s.now += 700
-    s.look("bats after S, cursor up, cursor left", moved)
-    s.now += 5500
+    s.keys("s")                                     # one press: two points (a text row) down ...
+    s.now += 150
+    bats(19, 17, "after S")
+    s.now += 450
+    bats(19, 17, "half a second after S (a bat must not run on)")
+    s.keys("w")
+    s.now += 150
+    s.keys("w")
+    s.now += 150
+    bats(15, 17, "after W, W")
+    s.arrow("^")                                    # the cursor keys are I and K
+    s.now += 150
+    bats(15, 15, "after cursor up")
+    s.arrow("_")
+    s.now += 150
+    s.keys("k")
+    s.now += 150
+    bats(15, 19, "after cursor down, K")
+    s.keys("i")
+    s.now += 150
+    bats(15, 17, "after I")
+    for k in range(7):                              # ... and not out of the court
+        s.keys("w")
+        s.now += 150
+    bats(5, 17, "after seven times W")
+    s.now += 3650
     s.look("points", points)
+    bats(5, 17, "at the end")
     s.keys("\\e")
     s.now += 200
     s.look("Esc", ended)
+    # the left bat in the point rows 17..20, the ball coming down on it
+    # from the right:
+    step("17 0 POS ! 5 BX ! 17 BY ! -1 DX ! 1 DY ! BALL STEP", "side of the left bat", 4, 18, 1, 1)
+    step("BALL STEP", "... and on, still downwards", 5, 19, 1, 1)
+    # from outside onto an end of the bat - its end point, or the corner
+    # next to it (not beside the bat, but the ball's next point would be
+    # the end point): back the way it came
+    step("5 BX ! 16 BY ! -1 DX ! 1 DY ! BALL STEP", "top point of the left bat, from above", 4, 17, 1, -1)
+    step("BALL STEP", "... and back the way it came", 5, 16, 1, -1)
+    step("5 BX ! 18 BY ! -1 DX ! -1 DY ! BALL STEP", "top point of the left bat, from below", 4, 17, 1, -1)
+    step("BALL STEP", "... and on, still upwards", 5, 16, 1, -1)
+    step("5 BX ! 15 BY ! -1 DX ! 1 DY ! BALL STEP", "upper corner of the left bat", 4, 16, 1, -1)
+    step("BALL STEP", "... and back the way it came", 5, 15, 1, -1)
+    # one row higher the ball goes past: on behind the bat to the edge
+    step("5 BX ! 14 BY ! -1 DX ! 1 DY ! BALL STEP", "past the left bat", 4, 15, -1, 1)
+    step("BALL STEP", "... into the column of the bat", 3, 16, -1, 1)
+    step("BALL STEP", "... behind it", 2, 17, -1, 1)
+    step("BALL STEP", "... and on", 1, 18, -1, 1)
+    step("BALL STEP", "... out on the left", 0, 0, 0, 0, point=1)
+    step("17 1 POS ! 56 BX ! 22 BY ! 1 DX ! -1 DY ! BALL STEP", "lower corner of the right bat", 57, 21, -1, 1)
+    step("BALL STEP", "... and back the way it came", 56, 22, -1, 1)
+    step("56 BX ! 21 BY ! 1 DX ! -1 DY ! BALL STEP", "bottom point of the right bat, from below", 57, 20, -1, 1)
+    step("BALL STEP", "... and back the way it came", 56, 21, -1, 1)
+    # below the bat and going down: no corner, past
+    step("56 BX ! 20 BY ! 1 DX ! 1 DY ! BALL STEP", "past the right bat", 57, 21, 1, 1)
+    step("BALL STEP", "... into the column of the bat", 58, 22, 1, 1)
+    step("BALL STEP", "... behind it", 59, 23, 1, 1)
+    step("BALL STEP", "... and on", 60, 24, 1, 1)
+    step("BALL STEP", "... out on the right", 0, 0, 0, 0, point=0)
+    # off the bottom wall and onto a bat in one step, two tones: the bat is
+    # as low as it goes, so the ball comes up onto its bottom point
+    step("29 0 POS ! 5 BX ! 33 BY ! -1 DX ! 1 DY ! BALL STEP", "wall, then bat", 4, 32, 1, 1)
 
     def judge(res):
+        # (a tone that follows another at once cuts it off: some edges of
+        # the old one - two of the wall's click before the tone of the bat,
+        # up to ten before the tone of a point, which comes after the
+        # scores are shown - then all of the new one)
         ts = tones(s.edges)
-        bat = [t for t in ts if tone_fault(t, 880, 20, what="") is None]
-        pt = [t for t in ts if tone_fault(t, 220, 200, what="") is None]
-        if len(bat) < 2:
-            return "%d tones of 880 Hz, 20 ms (ball on bat), expected 2 or more (tones: %s)" % (
-                len(bat), [len(t) for t in ts])
+        is_tone = lambda t, hz, ms: any(tone_fault(t[k:], hz, ms, what="") is None for k in range(0, 12, 2))
+        bat = [t for t in ts if is_tone(t, 880, 20)]
+        pt = [t for t in ts if is_tone(t, 220, 200)]
+        if len(bat) < 7:
+            return "%d tones of 880 Hz, 20 ms (ball on bat), expected the 7 of the steps at the prompt " \
+                   "or more (tones: %s)" % (len(bat), [len(t) for t in ts])
         if len(pt) != sum(s.score) or len(s.score) != 2:
-            return "%d tones of 220 Hz, 200 ms (a point), but the score is %s" % (len(pt), s.score)
+            return "%d tones of 220 Hz, 200 ms (a point), but the score is %s (tones: %s)" % (
+                len(pt), s.score, [(len(t), round((t[0][0] - ts[0][0][0]) / 48000)) for t in ts])
         if b.default and os.path.exists(pic):
             os.makedirs(b.manual, exist_ok=True)
             shutil.copyfile(pic, os.path.join(b.manual, "paddle.png"))
         g.info.append("gamekit.fth: " + g.kit.summary(b.syms["DPP"]))
         g.info.append("paddle.fth: " + g.typing.summary(g.kit.data))
-        g.info.append("  played: ball on bat %d times (880 Hz), final score %d : %d (as many tones of "
-                      "220 Hz), %d frames checked" % (len(bat), s.score[0], s.score[1], len(s.picres)))
+        g.info.append(codes_note("paddle", [s]))
+        g.info.append("  played: serve from row %d, ball on bat %d times in the game and 7 times at the "
+                      "prompt (880 Hz), final score %d : %d (as many tones of 220 Hz), %d frames checked" % (
+                          s.track[0][1], len(bat) - 7, s.score[0], s.score[1], len(s.picres)))
     s.final.append(judge)
     return g
 
@@ -2402,12 +3210,21 @@ class Blocks(Session):
         self.kit = Typed(b, "blocks-kit", "gamekit.fth")
         self.pre = Typed(b, "blocks-pre", "trails.fth", load=f("blocks-kit"))
         self.typing = Typed(b, "blocks-typed", "blocks.fth", load=f("blocks-pre"))
+        # Each file gives the user's characters its shapes.  The two that
+        # both games draw with have the same codes and the same rows in
+        # both files: defining them again writes nothing, and the others
+        # go into places that are still blank, so no page is erased.
+        self.pre.final += [expect_glyphs("trails"), flash_clean]
+        self.typing.final += [expect_glyphs("trails", "blocks"), expect_erases(0), flash_clean]
         self.flash = f("blocks-typed")
+        self.games = []             # the runs that play
 
     def game(self, name, n):
         """A run that starts the game for n players; the key that starts the
         pieces comes at the same moment in all runs."""
         s = Session(self.b, name, load=self.flash, to=self.b.syms["VTOP"])
+        s.codes = GAME_CODES["blocks"]
+        self.games.append(s)
         s.key_ms = 30               # a tick of the game is 40 ms, the keyboard ring holds 5 keys
         s.keys("blocks\\r")
         s.now += 900                                # the first screen
@@ -2447,18 +3264,18 @@ class Blocks(Session):
             if max(seen["now"] + seen["next"]) > 6:
                 return "shapes %s, next %s: not 0..6" % (seen["now"], seen["next"])
             for p in range(n):
-                got = self.well(rows, p, 189)
+                got = self.well(rows, p, SHAPE["box"])
                 if got != m.well[p]:
                     return "well %d: settled cells %s, the model has %s" % (
                         p + 1, sorted(got - m.well[p]), sorted(m.well[p] - got))
-                fall = self.well(rows, p, 188)
+                fall = self.well(rows, p, SHAPE["block"])
                 want = block_cells(seen["now"][p], 0, 4, 0)
                 if len(fall) != 4 or len(set((x - a, y - c) for (x, y), (a, c) in
                                              zip(sorted(fall), sorted(want)))) != 1:
                     return "well %d: falling piece at %s, expected shape %d" % (p + 1, sorted(fall), seen["now"][p])
                 seen["fall"] = sorted(fall)
                 x0, x, y = 1 + 19 * p, 14 - n - 16 * p, 2 + 2 * p
-                if any(ord(rows[cy][x0 + cx]) != 188 for cx, cy in block_cells(seen["next"][p], 0, x, y)):
+                if any(ord(rows[cy][x0 + cx]) != SHAPE["block"] for cx, cy in block_cells(seen["next"][p], 0, x, y)):
                     return "the next piece of player %d (shape %d) is not shown" % (p + 1, seen["next"][p])
                 if self.panel(rows, n, 11 + 2 * p, "ROWS") != m.rows[p]:
                     return "rows of player %d: row %d is %r, the model has %d" % (
@@ -2491,14 +3308,14 @@ class Blocks(Session):
                 def halted(v, rows):
                     if rows[17][13:18] != "PAUSE":
                         return "no PAUSE in row 17 after Space"
-                    seen["halt"] = sorted(self.well(rows, 0, 188))
+                    seen["halt"] = sorted(self.well(rows, 0, SHAPE["block"]))
 
                 def still(v, rows):
-                    if sorted(self.well(rows, 0, 188)) != seen["halt"] or rows[17][13:18] != "PAUSE":
+                    if sorted(self.well(rows, 0, SHAPE["block"])) != seen["halt"] or rows[17][13:18] != "PAUSE":
                         return "the piece moved while the game was halted"
 
                 def goes(v, rows):
-                    f = sorted(self.well(rows, 0, 188))
+                    f = sorted(self.well(rows, 0, SHAPE["block"]))
                     if rows[17][13:18] != "     ":
                         return "PAUSE still shown after a key"
                     if len(f) != 4 or f == seen["halt"] or [x for x, y in f] != [x for x, y in seen["halt"]]:
@@ -2641,7 +3458,7 @@ class Blocks(Session):
                     return "well %d is full, but row 15 is %r" % (p + 1, rows[15])
                 if n == 1 and rows[15][13:].rstrip() != "THE END":
                     return "the well is full, but row 15 is %r" % rows[15]
-                if not any(y <= 3 for x, y in self.well(rows, p, 189)):
+                if not any(y <= 3 for x, y in self.well(rows, p, SHAPE["box"])):
                     return "well %d is said to be full, but nothing is near its top" % (p + 1)
                 if "ok" not in rows[16]:
                     return "the game did not end"
@@ -2657,8 +3474,9 @@ class Blocks(Session):
         self.info.append("blocks.fth: " + t.summary(self.pre.data))
         self.info.append("  with gamekit.fth and trails.fth saved before it: %d bytes of flash and %d of "
                          "data space taken, %d and %d free"
-                         % (t.result_fcp - b.syms["CTOP"], t.data - b.syms["DPP"],
+                         % (t.result_fcp - b.ftop, t.data - b.syms["DPP"],
                             0x4000 - 8 - t.result_fcp, b.syms["VTOP"] - 36 - t.data))
+        self.info.append(codes_note("blocks", self.games))
         for n, (m, bursts, rounds) in ((1, one), (2, two)):
             self.info.append("  %d player%s: %d pieces placed by keys in %d rounds (%s), %s completed, "
                              "screen as in the model%s; then drops until %s was full"
@@ -2686,7 +3504,7 @@ def trails_field(b, score):
         if any(rows[y][0] != wall or rows[y][30] != wall for y in range(2, 17)):
             return "no wall along columns 0 and 30"
         inside = dict(((x, y), ord(rows[y][x])) for y in range(2, 17) for x in range(1, 30) if rows[y][x] != " ")
-        if inside != {(5, 9): 166, (25, 9): 167}:
+        if inside != {(5, 9): SHAPE["ball"], (25, 9): SHAPE["ring"]}:
             return "inside the wall: %s, expected only the heads at (5, 9) and (25, 9)" % inside
         if rows[0].split() != score:
             return "score line %r, expected %s" % (rows[0], " ".join(score))
@@ -2701,6 +3519,7 @@ def sc_trails(b, nostall=False):
         return []                                   # the games are laid out for 31 columns
     g = Game(b, "trails", "trails.fth")
     s = g.play
+    s.codes = GAME_CODES["trails"]
     blink = b.syms["vid_blink"]
     s.key_ms = 150
     seen = {}
@@ -2715,33 +3534,33 @@ def sc_trails(b, nostall=False):
             return "cursor not switched on again"
 
     def draw(v, rows):
-        if trail(rows, 188) != [(x, 9) for x in range(5, 15)] or trail(rows, 189) != [(x, 9) for x in range(16, 26)]:
-            return "trails %s and %s: both should lead straight to the middle" % (trail(rows, 188), trail(rows, 189))
-        if trail(rows, 170) != [(15, 9)] or trail(rows, 166) + trail(rows, 167):
+        if trail(rows, SHAPE["block"]) != [(x, 9) for x in range(5, 15)] or trail(rows, SHAPE["box"]) != [(x, 9) for x in range(16, 26)]:
+            return "trails %s and %s: both should lead straight to the middle" % (trail(rows, SHAPE["block"]), trail(rows, SHAPE["box"]))
+        if trail(rows, SHAPE["cross"]) != [(15, 9)] or trail(rows, SHAPE["ball"]) + trail(rows, SHAPE["ring"]):
             return "no cross where the heads met, or a head left"
         if rows[0].split() != ["0", "0"]:
             return "score line %r after a draw" % rows[0]
 
     def steered(v, rows):
-        left, right = trail(rows, 188), trail(rows, 189)
+        left, right = trail(rows, SHAPE["block"]), trail(rows, SHAPE["box"])
         up = [(x, y) for x, y in left if y < 9]
-        if not up or len(set(x for x, y in up)) != 1 or trail(rows, 166) != [(up[0][0], min(y for x, y in up) - 1)]:
-            return "the left head should be on its way up after W: trail %s, head %s" % (left, trail(rows, 166))
-        if any(x > 25 for x, y in right) or trail(rows, 170):
+        if not up or len(set(x for x, y in up)) != 1 or trail(rows, SHAPE["ball"]) != [(up[0][0], min(y for x, y in up) - 1)]:
+            return "the left head should be on its way up after W: trail %s, head %s" % (left, trail(rows, SHAPE["ball"]))
+        if any(x > 25 for x, y in right) or trail(rows, SHAPE["cross"]):
             return "the right head went back after L, or something crashed: %s" % right
-        seen["down"] = [c for c in right + trail(rows, 167) if c[1] > 9]
+        seen["down"] = [c for c in right + trail(rows, SHAPE["ring"]) if c[1] > 9]
 
     def crashed(v, rows):
-        cross = trail(rows, 170)
+        cross = trail(rows, SHAPE["cross"])
         if len(cross) != 1 or cross[0][1] != 1 or not 5 <= cross[0][0] <= 9:
             return "crosses at %s, expected one in the wall above the left player's trail" % cross
         if rows[0].split() != ["0", "1"]:
             return "score line %r, expected a point for the right player" % rows[0]
-        head = trail(rows, 167)
-        down = [c for c in trail(rows, 189) + head if c[1] > 9]
+        head = trail(rows, SHAPE["ring"])
+        down = [c for c in trail(rows, SHAPE["box"]) + head if c[1] > 9]
         if len(head) != 1 or len(down) < 2 or len(set(x for x, y in down)) != 1:
             return "the right head should be on its way down after cursor down: trail %s, head %s" % (
-                trail(rows, 189), head)
+                trail(rows, SHAPE["box"]), head)
 
     def won(v, rows):
         if rows[0].split() != ["0", "2", "WINS", "ok", "5"]:
@@ -2790,6 +3609,7 @@ def sc_trails(b, nostall=False):
             os.makedirs(b.manual, exist_ok=True)
             shutil.copyfile(pic, os.path.join(b.manual, "trails.png"))
         g.info.append("trails.fth: " + g.typing.summary(g.kit.data))
+        g.info.append(codes_note("trails", [s]))
         g.info.append("  played: Esc; then a match - a draw in the middle, a round with W, L (not obeyed) and "
                       "cursor down, four more that the left head ends in the wall: 0 : 5, 2 WINS; "
                       "%d frames checked" % len(s.picres))
@@ -2821,9 +3641,15 @@ class Rows(Session):
         self.typed, self.flash = [], {}
         for g, group in enumerate(self.GROUPS):
             load = None
-            for name in group:
+            for k, name in enumerate(group):
                 run = "rows%d-%s" % (g, name.split(".")[0])
-                self.typed.append((g, name, Typed(b, run, name, load=load)))
+                t = Typed(b, run, name, load=load)
+                # the user's characters: what the files so far have made
+                # of them (blocks.fth and trails.fth share two)
+                t.final.append(expect_glyphs(*[n.split(".")[0] for n in group[1:k + 1]]))
+                if k > 1:
+                    t.final.append(expect_erases(0))        # (see Blocks)
+                self.typed.append((g, name, t))
                 load = os.path.join(b.out, run + ".flash")
                 self.flash[name] = load
             for name in group:
@@ -2841,7 +3667,7 @@ class Rows(Session):
         sizes, last = [[] for g in self.GROUPS], -1
         for g, name, t in self.typed:
             if g != last:
-                dp, fcp, last = b.syms["DPP"], b.syms["CTOP"], g
+                dp, fcp, last = b.syms["DPP"], b.ftop, g
             t.run()
             if not self.take(t, "typing " + name):
                 return self
@@ -2849,7 +3675,7 @@ class Rows(Session):
             dp, fcp = t.data, t.result_fcp
             if name == self.GROUPS[g][-1]:
                 sizes[g] = "%s; in all %d + %d, %d and %d free" % (
-                    ", ".join(sizes[g]), fcp - b.syms["CTOP"], dp - b.syms["DPP"],
+                    ", ".join(sizes[g]), fcp - b.ftop, dp - b.syms["DPP"],
                     0x4000 - 8 - fcp, b.syms["VTOP"] - b.syms["PAD_GAP"] - dp)
         words = [(name, w) for name in self.FILES for w in colon_words(name)]
         if len(set(w for name, w in words)) != len(words):
@@ -2872,11 +3698,32 @@ class Rows(Session):
                     return "SEE %s takes %d rows, more than %d" % (w, n, SEE_ROWS)
             return fn
         for name in self.FILES:
-            ws = colon_words(name)
+            gone = THROWN.get(name, [])
+            ws = [w for w in colon_words(name) if w not in gone]
             for k in range(0, len(ws), 30):
                 s = Session(b, "rows-see-%s%d" % (name.split(".")[0], k // 30), load=self.flash[name])
                 for w in ws[k:k + 30]:
                     s.t("page see " + w.lower(), None, extra=250, check=listed(name, w))
+                s.run()
+                if not self.take(s, "SEE"):
+                    return self
+            if gone:
+                # the words that the file throws away again: they are not
+                # there; typed in once more, SEE lists them like the others
+                s = Session(b, "rows-see-%s-gone" % name.split(".")[0], load=self.flash[name])
+                for w in gone:
+                    s.t("' " + w.lower(), w.lower() + "?")
+                inside = False
+                for line in fth_lines(name)[0]:
+                    if line.startswith(": ") and line.split()[1] in gone:
+                        inside = True
+                    if inside:
+                        inside = line.split()[-1] != ";"
+                        s.t(line, "" if inside else "ok", blind=inside)
+                for w in gone:
+                    s.t("page see " + w.lower(), None, extra=250, check=listed(name, w))
+                s.final.append(lambda res: None if not res.prog16 and not res.erases
+                               else "defining %s again wrote to the flash" % " and ".join(gone))
                 s.run()
                 if not self.take(s, "SEE"):
                     return self
@@ -2964,7 +3811,7 @@ def sc_list(b, nostall=False):
     s.t("page " + bits + "t1 k1 . tb h@signed .", eight + "0 1 4 9 16 77 -31 ok", shown="")
     # a listing longer than the screen: of the kernel's words, each a row
     full = lambda v, rows: None if all(r.strip() == "kernel" for r in rows[1:b.rows - 1]) and \
-        not rows[b.rows - 1].strip() else "the listing did not stop at the end of the screen"
+        rows[b.rows - 1].rstrip() == MORE else "the listing did not stop at the end of the screen, with an arrow"
     s.t("page list dup", None, extra=300, check=full)
     s.keys("x")
     s.look("a key", full, wait=300)
@@ -3065,45 +3912,53 @@ def sc_change(b, nostall=False):
 
 def sc_change_game(b, nostall=False):
     """A saved game, changed the way a line of BASIC is: SEE a word of
-    examples/paddle.fth, type it in again with another number, play - the
-    ball is served from another row; EMPTY brings the old game back, SAVE
-    keeps the new one; NOPADDLE takes all of it away."""
+    examples/paddle.fth, type it in again with other numbers, play.  The
+    word is SERVE: as it comes it puts the ball in a random point row,
+    6..30; the new one always serves from row 4, where the old one never
+    does.
+    EMPTY brings the old game back, SAVE keeps the new one; NOPADDLE takes
+    all of it away."""
     if b.cols != 31:
         return []                                   # the games are laid out for 31 columns
     g = Game(b, "change-game", "paddle.fth")
     s = g.play
     s.pins = False
-    old = ": SERVE 15 BX ! 9 BY ! 0 DY ! 30 T ! ;"
-    new = ": SERVE 15 BX ! 4 BY ! 0 DY ! 30 T ! ;"
+    old = ": SERVE 30 BX ! 13 RND 2* 6 + BY ! 2 RND 2* 1- DY ! 30 T ! ;"
+    new = ": SERVE 30 BX ! 4 BY ! 1 DY ! 30 T ! ;"
 
-    def served(row):
+    def served(changed):
         def fn(v, rows):
-            if cells_with(rows, 166) != [(15, row)]:
-                return "ball at %s, expected in row %d" % (cells_with(rows, 166), row)
+            ball, st = paddle_ball(rows), paddle_vars(b, v)
+            if changed and (ball != [(30, 4)] or st["dy"] != 1):
+                return "ball at %s going %d, expected in point row 4, going down" % (ball, st["dy"])
+            if not changed and (len(ball) != 1 or ball[0][0] != 30 or not 6 <= ball[0][1] <= 30
+                                or st["dy"] not in (-1, 1)):
+                return "ball at %s going %d, expected in one of the point rows 6..30, going up or down" % (
+                    ball, st["dy"])
         return fn
 
-    def play(row, what):
+    def play(changed, what):
         s.keys("paddle\\r")
         s.now += 500
-        s.look("PADDLE " + what, served(row))
+        s.look("PADDLE " + what, served(changed))
         s.keys("\\e")
         s.now += 300
         s.page()
 
     s.t("list", "ok")                               # all of it is in flash
     s.t("see serve", old + " ok", extra=100)
-    play(9, "as it was typed")
+    play(False, "as it was typed")
     s.t(new, "change SERVE ok")
     s.t("page list", None, extra=200, check=listed([new]))
-    s.t("page see start", ": START G 24 0 FILL COURT 1 DX ! SERVE .SC 166 BALL ; ok", shown="", extra=200)
-    play(4, "with the new SERVE")
+    s.t("page see start", ": START G 24 0 FILL 17 0 POS ! 17 1 POS ! COURT 1 DX ! SERVE .SC BALL ; ok", shown="", extra=200)
+    play(True, "with the new SERVE")
     s.t("empty")
-    play(9, "after EMPTY")
+    play(False, "after EMPTY")
     s.t(new, "change SERVE ok")
     s.t("save", "ok", extra=400)
     s.reset()
     s.t("list", "ok")
-    play(4, "saved, after a power cycle")
+    play(True, "saved, after a power cycle")
     s.t("see serve", new + " ok", extra=100)
     s.t("nopaddle", "ok", extra=1500)
     s.t("serve", "serve?")
@@ -3232,6 +4087,7 @@ SCENARIOS = [
     ("video", sc_video, False, False),
     ("turnkey", sc_turnkey, True, False),
     ("marker", sc_marker, True, False),
+    ("title", sc_title, True, True),
     ("cut", sc_cut, True, True),
     ("words", sc_words, False, False),
     ("see", sc_see, False, True),
@@ -3242,6 +4098,7 @@ SCENARIOS = [
     ("code", sc_code, False, True),
     ("recurse", sc_recurse, False, True),
     ("gfx", sc_gfx, False, True),
+    ("glyph", sc_glyph, True, True),
     ("beep", sc_beep, False, True),
     ("list", sc_list, False, True),
     ("cut-ops", sc_cut_ops, True, True),

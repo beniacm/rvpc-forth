@@ -23,7 +23,7 @@
  * What you should see
  *
  *   RVPC 31x18@56Hz U    nnnn       mode; U = unrolled, L = looped pixels
- *   drv  nnnn font  1280            flash bytes: drivers / font (768 without TERM_GFX)
+ *   drv  nnnn font  1024            flash bytes: drivers / font (768 without TERM_GFX)
  *   ram   nnn all   nnnn            driver RAM bytes / whole image in flash
  *   F1 fast F2 prog F3 era
  *   _                               blinking cursor; typed keys appear here

@@ -25,13 +25,17 @@ row() {     # row NAME START END
 }
 
 font=$(sym font); font_end=$(sym font_end); forth=$(sym _m5_forth)
-ctop=$(sym CTOP); fend=$(sym Flash_end)
+ctop=$(sym CTOP); fend=$(sym Flash_end); ftop=$((ctop + $(sym NAME_LEN)))
 echo "== RVPC eForth, $TITLE =="
 echo "flash:"
-row "drivers: vectors, startup, video, keyboard, terminal" 0 "$font"
-row "font" "$font" "$font_end"
-row "Forth kernel (to CTOP, padded to a 64-byte page)" "$forth" "$ctop"
-row "free for saved words (CTOP .. end of flash)" "$ctop" "$fend"
+row "drivers: vectors, startup, video, keyboard, terminal" 0 "$forth"
+row "Forth kernel, padded to a 64-byte page" "$forth" "$font"
+row "character shapes; the last 128 bytes are the user's (GLYPH!)" "$font" "$font_end"
+row "Forth kernel, its last words (to CTOP)" "$font_end" "$ctop"
+printf '              %5d  Forth kernel in all, %d of it padding\n' \
+    $((font - forth + ctop - font_end)) $((font - $(sym KFONT) + ctop - 4 - $(sym KEND)))
+row "name of the program (TITLE)" "$ctop" "$ftop"
+row "free for saved words (to the end of the flash)" "$ftop" "$fend"
 printf '  kernel image %d bytes of %d; a block of saved words has 8 bytes of header\n' "$ctop" "$fend"
 words=$(printf '%s\n' "$SYMS" | grep -c ' Name_[0-9]*$' || true)
 printf '  words with a name in the kernel: %d\n' $((words + 1))

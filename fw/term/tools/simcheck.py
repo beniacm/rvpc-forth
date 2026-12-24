@@ -114,7 +114,7 @@ class Build:
         s = self.syms = read_symbols(self.elf, nm)
         with open(os.path.join(bdir, name + ".bin"), "rb") as f:
             image = f.read()
-        self.font = image[s["font"]:s["font_end"]]      # codes 0x20.. (with gfx.inc: ..0xBF)
+        self.font = image[s["font"]:s["font_end"]]      # codes 0x20.. (with gfx.inc: ..0x9F)
         self.cols, self.rows = s["VID_COLS"], s["VID_ROWS"]
         self.period, self.lines = s["VID_H_PERIOD"], s["VID_V_LINES"]
         self.vtop = s["VID_VTOP"]
@@ -367,8 +367,10 @@ def ps2_arg(events, start_ms, step_ms):
 class TermModel:
     """What term_emit does (term.S) and how the demo feeds it (demo.S)."""
 
-    def __init__(self, cols, rows, gfx=True):
-        self.cols, self.rows, self.gfx = cols, rows, gfx
+    def __init__(self, cols, rows, chars=96):
+        """chars: the number of glyphs in the font, from code 0x20 on; more
+        than 96 means that the build has graphics characters (TERM_GFX)."""
+        self.cols, self.rows, self.chars = cols, rows, chars
         self.cls()
 
     def cls(self):
@@ -382,8 +384,8 @@ class TermModel:
             self.s = self.s[1:] + [[" "] * self.cols]
 
     def emit(self, ch):
-        ch &= 0xFF if self.gfx else 0x7F
-        if ch >= 0xC0:
+        ch &= 0xFF if self.chars > 96 else 0x7F
+        if ch >= 0x20 + self.chars:
             pass
         elif ch >= 0x20:
             self.s[self.r][self.c] = chr(ch)
@@ -558,7 +560,7 @@ def scenario_edit(b):
         end += 160
     png = b.path("edit.png")
     text = b.run("edit", end, ["--ps2", arg, "--png", png, "--stats"] + b.dump_args())
-    model = TermModel(b.cols, b.rows, gfx=len(b.font) > 768)
+    model = TermModel(b.cols, b.rows, chars=len(b.font) // 8)
     for k in keys:
         model.key(k)
     rows, crow, ccol = b.screen_of(b.dumps(text)[-1])

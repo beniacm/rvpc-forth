@@ -11,8 +11,8 @@
 #   make bench                   the benchmark alone
 #   make games                   a second image with games of examples/
 #                                saved in it (not part of "make" or the tests)
-#   make games GAMES="paddle trails"   ... with these games (default:
-#                                blocks trails; paddle and blocks do not
+#   make games GAMES="blocks trails"   ... with these games (default:
+#                                paddle alone; paddle and blocks do not
 #                                fit together)
 #   make clean
 #
@@ -30,7 +30,9 @@
 #   helpers.txt    the addresses of the kernel's words without a name
 #   forth.lst forth.map forth.size, and test/ (logs of "make test")
 #   forth-16k-games.bin / .elf  ("make games" only, MODE=31) the 16 KB flash
-#                  with gamekit.fth and the games of GAMES saved in it
+#                  with gamekit.fth and the games of GAMES saved in it, and
+#                  their names as its name (TITLE; tools/imageid.py shows
+#                  name and version of an image)
 #
 # Nothing here flashes a board.  The driver sources are taken from ../term
 # unchanged.
@@ -122,7 +124,7 @@ all4:
 EMU     ?= ../../emu/ch32emu
 STOCK   ?= ../../refs/RV003eForth/RV003eForth.bin
 TESTOPT ?=
-GAMES   ?= blocks trails
+GAMES   ?= paddle
 test: all
 	@PYTHONDONTWRITEBYTECODE=1 python3 -I tools/forthtest.py $(B) --emu $(EMU) --nm $(NM) \
 		--stock $(STOCK) $(TESTOPT)

@@ -38,6 +38,31 @@
 \   5 rows completed   6 ticks until the piece falls a row
 \   7 is 1 when the well is full
 
+\ ---- the shapes -----------------------------------------
+\ The game draws with eight characters of its own, 144 to
+\ 151.  GLYPH! gives a character its shape: eight rows of
+\ eight pixels, the top row first.  A row is a number in
+\ which 128 is the leftmost pixel and 1 the rightmost; the
+\ $ says that it is written in hexadecimal.  The shapes go
+\ to flash at once and are no words of the dictionary:
+\ NOBLOCKS below does not take them back.  (GLYPH@ reads a
+\ shape: 144 GLYPH@ leaves the eight numbers.)
+\ Character 144: a block with a gap around it.
+$00 $7E $7E $7E $7E $7E $7E $00 144 GLYPH!
+\ Character 145: a hollow box.
+$00 $7E $42 $42 $42 $42 $7E $00 145 GLYPH!
+\ Character 146: a vertical line.
+$18 $18 $18 $18 $18 $18 $18 $18 146 GLYPH!
+\ Character 147: a horizontal line.
+$00 $00 $00 $FF $FF $00 $00 $00 147 GLYPH!
+\ Character 148: a corner of lines, down and left.
+$00 $00 $00 $F8 $F8 $18 $18 $18 148 GLYPH!
+\ Character 149: a corner of lines, up and left.
+$18 $18 $18 $F8 $F8 $00 $00 $00 149 GLYPH!
+\ Character 150: a corner of lines, down and right.
+$00 $00 $00 $1F $1F $18 $18 $18 150 GLYPH!
+\ Character 151: a corner of lines, up and right.
+$18 $18 $18 $1F $1F $00 $00 $00 151 GLYPH!
 \ ---- part 1: the piece ----------------------------------
 \ NOBLOCKS will forget everything from here on.
 MARKER NOBLOCKS
@@ -89,8 +114,8 @@ $A954 H, $8654 H, $A654 H,
 \ No room: take d off again, f is false.
   ELSE SWAP NEGATE SWAP C+! 0 THEN ;
 \ The same for the piece that is shown: wipe it, try,
-\ draw it where it is now (188 = block).
-: TRY ( d n -- f ) BL PUT GO 188 PUT ;
+\ draw it where it is now (144 = block).
+: TRY ( d n -- f ) BL PUT GO 144 PUT ;
 \ Part 1 goes to flash.
 SAVE
 \ ---- part 2: the panel and the next piece ---------------
@@ -124,7 +149,7 @@ SAVE
 : DEAL 4 F C@ DUP 3 F C! BL PUT
 \ Choose the shape after that one and show it; then the
 \ piece has its own shape again.
-  7 RND DUP 4 F C! 3 F C! 188 PUT 3 F C! ;
+  7 RND DUP 4 F C! 3 F C! 144 PUT 3 F C! ;
 \ The piece waits before it falls a row: 10 ticks at
 \ speed 1, 2 ticks at speed 9.
 : WAIT! 11 SPD - 6 F C! ;
@@ -136,7 +161,7 @@ SAVE
 \ The next piece comes: one piece more.
 : NEW ASIDE DEAL ATOP 1 PCS +! STAT
 \ Draw it if there is room; if not, the well is full.
-  FIT IF 188 PUT ELSE 1 7 F C! THEN ;
+  FIT IF 144 PUT ELSE 1 7 F C! THEN ;
 \ Screen address of the left end of row y of the well.
 : ROW ( y -- a ) W SWAP SCR ;
 \ True if none of the 10 cells of row y is blank.
@@ -153,9 +178,9 @@ SAVE
 : ZAP ( y -- ) SINK 1 ROW 10 BL FILL
 \ count the row, a high tone.
   1 5 F C+! 1500 40 BEEP ;
-\ The piece has landed: it becomes boxes (189), a low
+\ The piece has landed: it becomes boxes (145), a low
 \ blip.
-: LAND 189 PUT 200 15 BEEP
+: LAND 145 PUT 200 15 BEEP
 \ Take out every full row, then the next piece comes.
   17 1 DO I FULL IF I ZAP THEN LOOP NEW ;
 \ True if a well is full: the game is over.
@@ -204,18 +229,18 @@ SAVE
 SAVE
 \ ---- part 5: the frame and the first screen -------------
 \ The top or the bottom of the frame around the player's
-\ well, in row y: a horizontal line (156), 12 wide ...
-: EDGE ( c y -- ) ROW 1- DUP 12 156 FILL
+\ well, in row y: a horizontal line (147), 12 wide ...
+: EDGE ( c y -- ) ROW 1- DUP 12 147 FILL
 \ ... with the corner c at its left end and the corner
-\ c - 4 at its right end.
-  2DUP C! 11 + SWAP 4 - SWAP C! ;
-\ The frame: a vertical line (147) left ...
-: FRAME 17 1 DO 147 I ROW 1- C!
+\ c - 2 at its right end.
+  2DUP C! 11 + SWAP 2 - SWAP C! ;
+\ The frame: a vertical line (146) left ...
+: FRAME 17 1 DO 146 I ROW 1- C!
 \ ... and right of rows 1..16 ...
-  147 I ROW 10 + C! LOOP
-\ ... the top with the corners 154 and 150, the bottom
-\ with the corners 153 and 149.
-  154 0 EDGE 153 17 EDGE ;
+  146 I ROW 10 + C! LOOP
+\ ... the top with the corners 150 and 148, the bottom
+\ with the corners 151 and 149.
+  150 0 EDGE 151 17 EDGE ;
 \ The first screen: the name of the game ...
 : .NAME PAGE ." BLOCKS" CR CR
 \ ... what the keys below do ...

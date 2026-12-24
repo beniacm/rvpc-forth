@@ -70,7 +70,10 @@
  *   vid_blink   byte   cursor blink mask; 0 hides the cursor
  *   term_row, term_col  bytes, read only (set them with term_at)
  *   vid_screen  VID_ROWS x VID_COLS bytes; may be read and written freely
- *               (character codes: 0x20..0x7F font.inc, 0x80..0xBF gfx.inc)
+ *               (character codes: 0x20..0x7F font.inc, 0x80..0x9F gfx.inc)
+ *   vid_line    the line buffers.  Between video_off and video_on nobody
+ *               uses them: the first 64 bytes may be borrowed then (the
+ *               Forth's GLYPH! does that)
  *
  * Other resources taken: TIM1, TIM2, EXTI line 1, pins PA1 PA2 PC1 PC2
  * PC4 PD1, the AFIO remap register.  SysTick: beep_start starts it as a
@@ -79,6 +82,12 @@
  *
  * Options (rvpc.inc, section 1): TERM_GFX = 0 leaves out the graphics
  * glyphs, SND_BEEP = 0 the buzzer.
+ *
+ * Character shapes: font.inc and gfx.inc are one table of 8 bytes for
+ * each code from 0x20 on, which the line interrupt reads.  Its last 128
+ * bytes (codes 0x90..0x9F) are erased flash, for characters that a
+ * program defines.  Nothing here writes them.  (The Forth does: it places
+ * the table so that those bytes are two flash pages of their own.)
  * ----------------------------------------------------------------------
  */
 
@@ -116,7 +125,7 @@ _m4_font:
 font:
     .include "font.inc"
 #if TERM_GFX
-    .include "gfx.inc"          /* codes 0x80..0xBF: must follow font.inc */
+    .include "gfx.inc"          /* codes 0x80..0x9F: must follow font.inc */
 #endif
 font_end:
     .balign 2

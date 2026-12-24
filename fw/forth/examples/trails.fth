@@ -31,6 +31,26 @@
 \ 3 right); p PTS the rounds he has won.  T of
 \ gamekit.fth is the time between two steps, in ms.
 
+\ ---- the shapes -----------------------------------------
+\ The game draws with five characters of its own (and
+\ with 143, the full block).  GLYPH! gives a character
+\ its shape: eight rows of eight pixels, the top row
+\ first.  A row is a number in which 128 is the leftmost
+\ pixel and 1 the rightmost; the $ says that it is written
+\ in hexadecimal.  The shapes go to flash at once and are
+\ no words of the dictionary: NOTRAILS below does not take
+\ them back.  144 and 145 are the same as in blocks.fth,
+\ so that both games can be in the flash together.
+\ Character 144: a block with a gap around it.
+$00 $7E $7E $7E $7E $7E $7E $00 144 GLYPH!
+\ Character 145: a hollow box.
+$00 $7E $42 $42 $42 $42 $7E $00 145 GLYPH!
+\ Character 152: a ball.
+$3C $7E $FF $FF $FF $FF $7E $3C 152 GLYPH!
+\ Character 153: a ring.
+$3C $66 $C3 $C3 $C3 $C3 $66 $3C 153 GLYPH!
+\ Character 154: a diagonal cross.
+$C3 $E7 $7E $3C $3C $7E $E7 $C3 154 GLYPH!
 \ ---- part 1: the heads ----------------------------------
 \ NOTRAILS will forget everything from here on.
 MARKER NOTRAILS
@@ -40,18 +60,18 @@ ICREATE DT -31 H, -1 H, 31 H, 1 H,
 \ Draw character c where player p's head is.
 : HEAD ( c p -- ) POS @ C! ;
 \ Move player p's head one cell.  Where it was is trail
-\ now: a block (188) for player 0, a box (189) for 1.
-: HOP ( p -- ) DUP 188 + OVER HEAD
+\ now: a block (144) for player 0, a box (145) for 1.
+: HOP ( p -- ) DUP 144 + OVER HEAD
 \ The direction he wants is the one of this step.
   DUP DIR C@ 2DUP SWAP DIR 1+ C!
 \ Move the head's address by what the table says.
   2* DT + H@SIGNED SWAP POS +! ;
 \ Player p's head has arrived.  Not on a blank: it has
-\ crashed, m is p + 1, and a cross (170) is drawn ...
-: ARRIVE ( p -- m ) DUP POS @ C@ BL XOR IF DUP 1+ 170
-\ ... else m is 0 and the head is drawn, a ball (166) or
-\ a ring (167).
-  ELSE 0 OVER 166 + THEN ROT HEAD ;
+\ crashed, m is p + 1, and a cross (154) is drawn ...
+: ARRIVE ( p -- m ) DUP POS @ C@ BL XOR IF DUP 1+ 154
+\ ... else m is 0 and the head is drawn, a ball (152) or
+\ a ring (153).
+  ELSE 0 OVER 152 + THEN ROT HEAD ;
 \ One step of both heads.  m says who has crashed: 1 the
 \ left player, 2 the right one, 3 both.
 : ADV ( -- m ) 0 2 0 DO I HOP I ARRIVE OR LOOP
@@ -85,8 +105,8 @@ SAVE
   17 2 DO 1 I SCR 29 BL FILL LOOP ;
 \ Put player p's head in column x of row 9 ...
 : PLACE ( x d p -- ) ROT 9 SCR OVER POS !
-\ ... draw it, a ball (166) or a ring (167) ...
-  DUP 166 + OVER HEAD
+\ ... draw it, a ball (152) or a ring (153) ...
+  DUP 152 + OVER HEAD
 \ ... and let it face direction d: 257 * puts d in both
 \ bytes, the direction wanted and the one of the last
 \ step.

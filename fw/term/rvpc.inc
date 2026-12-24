@@ -44,8 +44,15 @@
 #endif
 
 #ifndef TERM_GFX
-#define TERM_GFX 1              /* 1 = graphics glyphs for codes 0x80..0xBF       */
-#endif                          /*     (gfx.inc, 512 bytes of flash); 0 = none    */
+#define TERM_GFX 1              /* 1 = graphics characters 0x80..0x9F (gfx.inc,   */
+#endif                          /*     256 bytes of flash); 0 = none              */
+    .equ TERM_GFX_N, 16         /* 0x80..0x8F: the glyphs in gfx.inc, the quarter */
+                                /* blocks (tools/mkgfx.py makes them; gfx.inc     */
+                                /* checks this number)                            */
+    .equ TERM_USR_N, 16         /* 0x90..0x9F: the user's characters behind them, */
+                                /* erased flash in the image (the Forth's GLYPH!  */
+                                /* writes them).  term_emit shows the codes up to */
+                                /* 0x80 + TERM_GFX_N + TERM_USR_N - 1             */
 
 #ifndef SND_BEEP
 #define SND_BEEP 1              /* 1 = buzzer tones from a SysTick interrupt      */
@@ -306,7 +313,7 @@
     .equ KEY_F2,         0x82
     .equ KEY_F3,         0x83
     .equ KEY_UP,         0xC9                   /* cursor keys: the letters I J K L with bit 7  */
-    .equ KEY_LEFT,       0xCA                   /* set; term_emit ignores 0xC0..0xFF            */
+    .equ KEY_LEFT,       0xCA                   /* set; term_emit ignores 0xAC..0xFF            */
     .equ KEY_DOWN,       0xCB
     .equ KEY_RIGHT,      0xCC
 

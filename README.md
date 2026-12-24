@@ -17,11 +17,13 @@ keyboard). Everything else was developed and tested in the simulator in
 timing in the simulator is a model, not a measurement. If a monitor does not
 accept the picture, the timing constants are in `fw/term/rvpc.inc`.
 
-The graphics characters, `BEEP`, the cursor keys, the example games and the
+The graphics characters, the characters of your own (`GLYPH!`), `BEEP`,
+the cursor keys, the example games and the
 words described under "Words for games", "Machine code", "Recursion" and
 "Inner words by address" were added after that run, and so were `LIST`, the
-replacing of a word by typing it in again ("Changing a program") and the
-new way of taking flash back. They have been tested in the simulator only,
+replacing of a word by typing it in again ("Changing a program"), the
+new way of taking flash back, and `TITLE` with the name in the flash ("What
+the image is called"). They have been tested in the simulator only,
 not yet on hardware.
 
 ## What you get
@@ -33,7 +35,8 @@ not yet on hardware.
   - `MARKER name` makes a word that forgets itself and everything saved
     after it. (What is saved from a marker on begins a new 64-byte page of
     the flash; up to 60 bytes are given up for that.)
-  - `FACTORY-RESET` removes all saved words.
+  - `FACTORY-RESET` removes all saved words, the name and the shapes of
+    your own characters.
 - Saved words are found again after power-on. A `SAVE` interrupted by a
   power cut is cleaned up at the next start.
 - `SEE name` lists a word of your own as source that can be typed in again
@@ -45,9 +48,11 @@ not yet on hardware.
 - `DO ?DO LOOP +LOOP I J LEAVE UNLOOP`, `/ MOD /MOD`, `PAGE`, `AT-XY`, paged
   `WORDS`, in addition to what RV003eForth has (`FOR NEXT`, `BEGIN UNTIL`,
   `IF ELSE THEN`, 32-bit cells, ...).
-- 64 graphics characters (codes 128 to 191) for boxes, block pictures and
-  games, `BEEP` for the buzzer, key codes for the cursor keys, and `SCR`,
-  `CURSOR` and `RND` for games; see below.
+- Graphics characters: the 16 quarter blocks (codes 128 to 143) and 16
+  characters of your own (144 to 159), whose shapes `GLYPH!` writes to
+  flash and `GLYPH@` reads. `BEEP` for the buzzer,
+  key codes for the cursor keys, and `SCR`, `CURSOR` and `RND` for games;
+  see below.
 - `CODE` ... `END-CODE` for words in machine code, `RECURSE`, and `&$1234`
   to call a kernel word that has no name by its address; see below.
 - `FAST` turns the screen off and gives the program the whole CPU; `SLOW`
@@ -55,12 +60,17 @@ not yet on hardware.
   for Forth.
 - Turnkey: `' word APP!` runs a saved word at power-on; Esc within the first
   second skips it.
+- `TITLE name` writes a name for the saved program into the flash. A
+  programmer that reads the chip can show it, with a version that counts
+  the `SAVE`s; see "What the image is called".
 
-Default build (31 columns): 12,544 bytes of the 16,384 are used, 3,840 are
-free for saved words (2,368 with the unrolled pixel code; 3,584 and 2,944 in
+Default build (31 columns): 12,608 bytes of the 16,384 are the kernel (128
+of them the shapes of your own characters), 16
+hold the name of the program, 3,760 are
+free for saved words (2,288 with the unrolled pixel code; 3,504 and 2,800 in
 the 23-column builds). RAM dictionary for unsaved words: 576 bytes, less 2
 bytes for every colon word of your own, saved or not (768 in the 23-column
-builds). An input line holds 64 characters. The kernel has 171 words with a
+builds). An input line holds 64 characters. The kernel has 174 words with a
 name; 130 of them are ANS Forth names. Some of those differ from the
 standard: `,` and `C,` compile into the dictionary,
 not at `HERE` (which belongs to the variable space, as `ALLOT` does);
@@ -77,7 +87,9 @@ the place of the old one. So a word is changed much as a line is in BASIC:
 1. `LIST` shows the words that are still in RAM, the oldest first.
    `LIST name` shows all words from `name` to the newest one, saved or not:
    `LIST NOPADDLE` is the whole of `paddle.fth`. When the screen is full
-   the listing waits; a key goes on, Esc ends it. `SEE name` shows one
+   the listing waits, with an arrow down (character 127) at the start of
+   the bottom line;
+   a key goes on, Esc ends it. `SEE name` shows one
    word.
 2. Type the word in again, with the change: `: NAME ... ;`. The Forth
    answers `change NAME`. From now on every word that calls `NAME` runs the
@@ -90,11 +102,11 @@ the place of the old one. So a word is changed much as a line is in BASIC:
 With `gamekit.fth` and `paddle.fth` saved:
 
     SEE SERVE
-    : SERVE 15 BX ! 9 BY ! 0 DY ! 30 T ! ;  ok
-    : SERVE 15 BX ! 4 BY ! 0 DY ! 30 T ! ; change SERVE ok
-    PADDLE             \ the ball now starts in row 4 (Esc ends the game)
+    : SERVE 30 BX ! 13 RND 2* 6 + BY ! 2 RND 2* 1- DY ! 30 T ! ;  ok
+    : SERVE 30 BX ! 4 BY ! 1 DY ! 30 T ! ; change SERVE ok
+    PADDLE             \ the ball now always starts at the top (Esc ends the game)
     LIST
-    : SERVE 15 BX ! 4 BY ! 0 DY ! 30 T ! ;  ok
+    : SERVE 30 BX ! 4 BY ! 1 DY ! 30 T ! ;  ok
     SAVE               \ keep it; EMPTY instead brings the old game back
 
 What to know:
@@ -132,26 +144,78 @@ What to know:
 ## Graphics characters
 
 `code EMIT` shows them; they can also be stored straight into the screen
-memory. The codes are given in hex. The shapes were drawn for this project
-(`fw/term/tools/mkgfx.py` generates `fw/term/gfx.inc`).
+memory. The kernel has only the quarter blocks, to leave the flash to your
+words; a program gives up to 16 more characters the shapes it needs. The
+shapes in the kernel were drawn for this project (`fw/term/tools/mkgfx.py`
+generates `fw/term/gfx.inc`, and has the shapes of the example games).
 
-| Codes | Shapes |
-| --- | --- |
-| 80-8F | quarter blocks: 80 + 1 (upper left) + 2 (upper right) + 4 (lower left) + 8 (lower right). 80 is empty, 8F is full |
-| 90-9F | lines that join from cell to cell: 90 + 1 (up) + 2 (down) + 4 (left) + 8 (right). 93 vertical, 9C horizontal, 9A 96 99 95 corners, 9B 97 9E 9D tees, 9F cross |
-| A0-A3 | round corners: down and right, down and left, up and right, up and left |
-| A4 A5 | light shade, medium shade |
-| A6 A7 | ball, ring |
-| A8-AB | diagonal /, diagonal \, diagonal cross, dotted vertical line |
-| AC-AF | triangles: lower right, lower left, upper right, upper left |
-| B0-B3 | thin bar at the left, right, top, bottom edge |
-| B4-B7 | arrows: up, down, left, right |
-| B8-BB | heart, diamond, club, spade |
-| BC-BF | block with a gap around it, hollow box, thick vertical bar, bricks |
+| Codes | Hex | Shapes |
+| --- | --- | --- |
+| 127 | 7F | arrow down. `LIST`, `SEE` and `WORDS` show it when they wait |
+| 128-143 | 80-8F | quarter blocks: 128 + 1 (upper left) + 2 (upper right) + 4 (lower left) + 8 (lower right). 128 is empty, 143 is full |
+| 144-159 | 90-9F | your own characters: the shapes that `GLYPH!` gave them. One that has no shape yet shows as a full block |
 
-Codes C0-FF show nothing. `TYPE`, `."` and the keyboard stay ASCII.
-`TERM_GFX = 0` in `fw/term/rvpc.inc` leaves the graphics characters out
-(512 bytes).
+`EMIT` shows nothing for the codes 160-255 (the cursor keys have codes
+there); stored in the screen memory, these show garbage. `TYPE`, `."` and
+the keyboard stay ASCII.
+
+### Characters of your own
+
+`GLYPH! ( r0 r1 r2 r3 r4 r5 r6 r7 c -- )` gives character c, 144 to 159, a
+shape: eight rows of eight pixels, the top row first. A row is a number in
+which bit 7 (128) is the leftmost pixel and bit 0 the rightmost, so in
+binary it reads like the picture:
+
+    BINARY
+    01100110
+    11111111
+    11111111
+    11111111
+    01111110
+    00111100
+    00011000
+    00000000
+    DECIMAL 144 GLYPH!
+    144 EMIT
+
+This makes character 144 a heart and shows it. Only the low 8 bits of a row
+count. A code that is not 144 to 159 gives the error `glyph?`, and nothing
+is written.
+
+`GLYPH@ ( c -- r0 r1 r2 r3 r4 r5 r6 r7 )` reads a shape back in the same
+form. After the lines above, `144 GLYPH@ .S` shows
+`102 255 255 255 126 60 24 0` (and `2DROP 2DROP 2DROP 2DROP` takes the
+numbers off the stack again). It reads every character that has a shape,
+32 to 159: `65 GLYPH@ 145 GLYPH!` makes 145 a copy of the letter A, to
+start a new shape from. Other codes give `glyph?`.
+
+What to know about them:
+
+- The shapes are in flash, in two pages of their own (8 characters each),
+  not in the dictionary: they cost no room for words. `GLYPH!` writes at
+  once, and the screen goes dark for a moment as it does for `SAVE`. The
+  same shape again writes nothing. A new shape for a character that has
+  one erases and rewrites the page, with the other seven characters in it
+  as they were.
+- `GLYPH!` is typed as a command, outside colon definitions (the example
+  games have such lines at the top). Inside a word it works too:
+  `paddle.fth` makes its 16 dots in a loop.
+- The shapes stay through power-off, `SAVE`, `EMPTY` and the `MARKER`
+  words: forgetting a program does not take its shapes back. Only
+  `FACTORY-RESET` erases them (to full blocks again).
+- There is one set of 16 for the whole flash, so the shapes of one program
+  at a time. `paddle.fth` makes round dots of all 16. `blocks.fth` and
+  `trails.fth` share two (144 block, 145 box) and have 146-151 (lines and
+  corners) and 152-154 (ball, ring, cross) for themselves, so these two
+  can be in the flash together. An image with `paddle.fth` and an image
+  with `blocks.fth` and `trails.fth` use the same characters for different
+  shapes: a game typed in later changes the shapes of the one before.
+- A changed shape changes the CRC of the image, while its name and version
+  stay the same (see "What the image is called").
+
+`TERM_GFX = 0` in `fw/term/rvpc.inc` leaves the graphics characters 128 to
+159 out (256 bytes of shapes), and with them `GLYPH!` and `GLYPH@`. The
+Forth builds that way; it was not tested.
 
 ## Sound
 
@@ -183,7 +247,7 @@ keys. Ins, Del, Home, End and the page keys give nothing.
 
 - `SCR ( x y -- a )` gives the address of the screen cell in column x and
   row y. A character code stored there with `C!` shows at once, without
-  moving the cursor: `166 15 9 SCR C!` puts a ball in the middle. It is
+  moving the cursor: `143 15 9 SCR C!` puts a full block in the middle. It is
   right in the 31- and in the 23-column builds.
 - `CURSOR ( f -- )` hides the cursor (`0 CURSOR`) or shows it again
   (`1 CURSOR`).
@@ -194,7 +258,8 @@ keys. Ins, Del, Home, End and the page keys give nothing.
 ## Examples
 
 `fw/forth/examples/` has three games, written in Forth for the 31-column
-build. This Forth keeps no source text, so the files are meant to be typed
+build. Each makes the shapes it draws with at its top, with `GLYPH!` (see
+"Characters of your own"). This Forth keeps no source text, so the files are meant to be typed
 in: no line is longer than 60 characters, and each file comes in parts that
 fit the RAM dictionary and end with `SAVE`. All three games need
 `gamekit.fth`, which is typed in first. No word in these files takes more
@@ -204,7 +269,7 @@ read on the board and typed in again.
 | File | Start with | What it is | Left player | Right player |
 | --- | --- | --- | --- | --- |
 | `gamekit.fth` | | What the games share: 24 bytes of memory for the game that runs, `GKEY` to find a pressed key in a string of game keys, the scores. | | |
-| `paddle.fth` | `PADDLE` | Bat and ball for two. A bat keeps moving until another of its keys is pressed. Nine points win. | W up, S down, A stop | I up, K down, J stop, or cursor up, down, left |
+| `paddle.fth` | `PADDLE` | Bat and ball for two, drawn with quarter-block points (62 x 36 of them), so the ball, a round dot, and the bats move in steps of half a character. One press of a key moves a bat one row. A bat sends the ball back as a wall would; a ball that comes from outside onto an end of a bat (its end point or the corner next to it) goes back the way it came; a ball that passes above or below a bat flies on to the edge of the screen, and the other player has a point. Nine points win. | W up, S down | I up, K down, or cursor up, down |
 | `blocks.fth` | `BLOCKS` | Pieces of four cells fall into a well; a full row vanishes. For one player, with speed, pieces, rows and the best number of rows (kept until power-off) beside the well, or for two side by side: the one whose well fills up first loses. Every eight rows the pieces fall faster. Space halts the game. | A left, D right, W turn, S drop | J left, L right, I turn, K drop, or the cursor keys (up turns, down drops) |
 | `trails.fth` | `TRAILS` | A duel for two. Each steers a head that never stops and leaves a trail. Who runs into the wall or a trail loses the round; both in the same step is a draw. The heads get faster during a round. Five rounds win. | W up, A left, S down, D right | I up, J left, K down, L right, or the cursor keys |
 
@@ -212,21 +277,28 @@ read on the board and typed in again.
 alone may use either set of keys. Esc ends every game.
 
 In flash, `gamekit.fth` takes 420 bytes and 28 bytes of data space,
-`paddle.fth` 1,024 and 16, `blocks.fth` 2,400 and 16, `trails.fth` 816 and
+`paddle.fth` 1,240 and 16, `blocks.fth` 2,400 and 16, `trails.fth` 816 and
 none. Each file begins with a `MARKER`, whose part of the flash starts on a
-new page of 64 bytes: that can cost up to 60 bytes more. A flash without
-saved words has room for 3,832 bytes. `gamekit.fth`, `blocks.fth` and
-`trails.fth` fit together (136 bytes of flash are left, and 68 of the
-112 bytes of data space); so do `gamekit.fth`, `paddle.fth` and
-`trails.fth`. `paddle.fth` and `blocks.fth` do not fit together any more.
+new page of 64 bytes: that can cost up to 60 bytes more. The shapes take
+none of this room. A flash without
+saved words has room for 3,752 bytes; when the first thing saved is a
+`MARKER`, as here, 48 of them are not used (see "What the image is
+called"). `gamekit.fth`, `blocks.fth` and
+`trails.fth` fit together (8 bytes of flash are left, and 68 of the
+112 bytes of data space). `gamekit.fth`, `paddle.fth` and
+`trails.fth` have room together too, but `trails.fth` gives five of the
+round dots of `paddle.fth` other shapes.
+`paddle.fth` and `blocks.fth` do not fit together any more.
 `NOKIT`, `NOPADDLE`, `NOBLOCKS` and `NOTRAILS` remove the files again (they
 are `MARKER` words: each also removes what was typed in after it).
 
 `make -C fw/forth games` makes `fw/forth/build/31-looped/forth-16k-games.bin`
-and `.elf`: the 16 KB image with `gamekit.fth`, `blocks.fth` and
-`trails.fth` already saved in it. `make -C fw/forth games GAMES="paddle
-trails"` puts other games in. The simulator types the files in for that;
-the kernel part is the same as in `forth-16k.bin`.
+and `.elf`: the 16 KB image with `gamekit.fth` and `paddle.fth` already
+saved in it. `make -C fw/forth games GAMES="blocks trails"` puts other
+games in. The simulator types the files in for that;
+the kernel part is the same as in `forth-16k.bin`, but for the shapes of
+the games' characters. With `paddle.fth` alone,
+2,016 bytes of flash and 68 of data space stay free for words of your own.
 
 ### Scratch memory for a program
 
@@ -301,12 +373,13 @@ less inside `DO` loops.
 Many inner words of the kernel have no name in the dictionary, to save
 flash (`NUMBER?`, `TOKEN`, the run time parts of the compiler, ...). They
 can still be used by address: a number with `&` in front of it stands for
-the word at that address. Typed at the prompt, `5 &$1496 .` runs the word
-(`2+` in the default build as it is now; `5 $1496 EXECUTE .` does the
-same). Inside a definition, `: T &$1496 ;` compiles a call to it, in the
+the word at that address. Typed at the prompt, `5 &$0F8E .` runs the word
+(`2+` in the default build as it is now; `5 $0F8E EXECUTE .` does the
+same). Inside a definition, `: T &$0F8E ;` compiles a call to it, in the
 two bytes any other word takes. `COMPILE, ( xt -- )` is there too, as in
 the standard: `[ ' DUP COMPILE, ]`. `SEE` shows a word without a name in
-the same form, `&$1496`, so its output can be typed in again.
+the same form (`&$F8E`, without the zero in front), so its output can be
+typed in again.
 
 The addresses are in `fw/forth/build/31-looped/helpers.txt` (one file for
 each of the four builds, written by the build). They change with every
@@ -316,6 +389,76 @@ or work on the return stack. Nothing checks the address, and a wrong one
 crashes the machine. `&` is meant for words in flash; a call that was
 compiled to a saved word by its address goes wrong when that word is
 removed later (`MARKER`, `FACTORY-RESET`).
+
+## What the image is called
+
+The flash carries a name and a version of the program that is saved in it,
+so that a programmer which reads a chip can say what it holds and file a
+backup under that name. This is the format (all addresses are flash
+addresses, cells are 16 bits, low byte first):
+
+- The kernel ends at an address A that is a multiple of 64 (`CTOP` in the
+  sources; it is different in every build).
+- A-4 to A-1: the four ASCII bytes `RVF1`, the last bytes of the kernel.
+- A to A+15: the name, 1 to 16 printable ASCII characters (0x21 to 0x7E),
+  the rest 0xFF. All 0xFF, erased flash, means no name.
+- From A+16: the chain of saved blocks. Every `SAVE` and every `APP!`
+  appends one block.
+
+To find A, try 64, 128, 192, ...: the mark must be at A-4, and the cell at
+A+16 must be one that a chain can begin with: 0xFFFF, 0, or the "next" of
+a block as below.
+
+The version is the number of blocks in the chain. It is not stored; walk
+the chain as the kernel does at every start:
+
+1. x = A+16.
+2. If x is 0x4000, the end of the flash, the chain ends. Else read the
+   cell n at x.
+3. n = 0 is a seal (the rest of this page is not used): x becomes the next
+   multiple of 64 above x, the version stays; go to 2.
+4. If n > x, n <= 0x4000 and n is a multiple of 4, this is a block that
+   counts: the version is one more, x becomes n; go to 2.
+5. Anything else (0xFFFF is erased flash) ends the chain.
+
+So a kernel alone has version 0, and every `SAVE` and `APP!` makes the
+version one more. A `MARKER` word that forgets saved words takes their
+blocks away, and the version goes back by as many. Two chips can therefore
+have the same name and version and still differ; the CRC-32 of the whole
+16 KB tells them apart. (The shapes of your own characters, `GLYPH!`, are
+in the kernel's part, in the 128 bytes from A-256 on. They are in the CRC,
+but a new shape changes neither name nor version.)
+
+`TITLE name` writes the name: the next word of the line, as it was typed
+(upper and lower case are kept), cut to 16 characters. It is written to
+flash at once, before or after a `SAVE`; the screen goes dark for a moment
+as it does for `SAVE`. A name can be given once. If there is one, `TITLE`
+shows it and writes nothing:
+
+    TITLE PADDLE  ok
+    TITLE BAT+BALL PADDLE is set
+
+`TITLE` alone shows the name the same way; if there is none, it does
+nothing. `FACTORY-RESET` erases the name together with all saved words,
+and nothing else does: `EMPTY` and the `MARKER` words leave it. (If a
+`MARKER` is the first thing that is saved, as in `gamekit.fth`, its part of
+the flash begins on the page behind the name, and the 48 bytes between are
+not used.)
+
+`python3 fw/forth/tools/imageid.py FILE.bin` reads all this out of an image
+file: the CRC-32 (the one of zlib, over the file padded with 0xFF to 16,384
+bytes), the name and the version, or that the file is not an image of this
+Forth. It is the reference for the rules above.
+
+    $ cd fw/forth
+    $ python3 tools/imageid.py build/31-looped/forth-16k.bin build/31-looped/forth-16k-games.bin
+    build/31-looped/forth-16k.bin: CRC 3B1A2EDC, no name, version 0 (kernel to 0x3140)
+    build/31-looped/forth-16k-games.bin: CRC 435A8B57, name PADDLE, version 4 (kernel to 0x3140)
+
+`make games` types `TITLE` too: the image with `paddle.fth` is called
+`PADDLE`, the one of `GAMES="blocks trails"` is `BLOCKS+TRAILS` (the names
+of the games joined with `+`, cut to 16 characters). `forth-16k.bin` has no
+name.
 
 ## Building
 
@@ -338,7 +481,7 @@ The outputs are in `fw/forth/build/31-looped/`:
 - `forth.bin` / `forth.elf`: the kernel alone.
 - `helpers.txt`: the addresses of the inner words without a name.
 - `forth-16k-games.bin` / `.elf` (after `make games`): the whole flash with
-  example games saved in it.
+  example games saved in it, and their name.
 
 `tools/fetch-refs.sh` fetches the two upstream projects into `refs/`. They
 are needed only for the simulator's oracle tests, the benchmark against stock

@@ -9,10 +9,12 @@
  *
  *   ../term/   the console drivers, included unchanged:
  *              startup.S (vector table, reset, clock, hardware setup),
- *              video.S, kbd.S, term.S, font.inc, with rvpc.inc
+ *              video.S, kbd.S, term.S, with rvpc.inc
  *   forth.S    the Forth kernel: RV003eForth by Wolfgang Strauss, changed
  *              to use these drivers and to compile new words into RAM
- *              (the list of changes is at the top of that file)
+ *              (the list of changes is at the top of that file).  It
+ *              includes the drivers' character shapes, font.inc and
+ *              gfx.inc, near its end, where they begin a flash page.
  *
  * Copyright (C) 2026 the rvpc-forth authors
  * forth.S: Copyright (C) 2026 Wolfgang Strauss (wost), based on
@@ -46,6 +48,8 @@
  *   -------  ----  ------------------------------------------------------
  *   0x000     868  driver block (rvpc.inc): 2 line buffers, variables,
  *                  keyboard ring, 31 x 18 screen.      (23 columns: 660)
+ *                  (GLYPH! borrows the first 64 bytes of the line buffers
+ *                  while it has the screen off.)
  *   0x364      68  user area: 17 cells ('BOOT BASE tmp #TIB >IN HLD 'EVAL
  *                  CONTEXT CP DP LAST, C, accumulator, FCP FLAST FDP, the
  *                  state of RND, the end of the dictionary's room).  (The
@@ -79,11 +83,19 @@
  * Flash, 0x0000 .. 0x4000 (16384 bytes; programmed through 0x08000000)
  *
  *   0x0000  vector table (39 entries), reset code, clock and hardware
- *           setup, video, keyboard, terminal               2470 bytes
- *           font, 96 characters                             768 bytes
- *           graphics, 64 characters (TERM_GFX)              512 bytes
- *           Forth kernel, padded to a multiple of 64       see "make sizes"
- *   CTOP    saved words: a chain of blocks, each written by one SAVE
+ *           setup, video, keyboard, terminal               2656 bytes
+ *           Forth kernel, all but its last two words       see "make sizes"
+ *           (padding, 0 to 63 bytes, to the next page of 64 bytes)
+ *   font    the character shapes, 8 bytes each: 16 pages
+ *           codes 32..127, ASCII and an arrow down          768 bytes
+ *           codes 128..143, quarter blocks (TERM_GFX)       128 bytes
+ *           codes 144..159, the user's characters: erased   128 bytes
+ *           in the image, written by GLYPH!.  They are two
+ *           pages with nothing else in them.
+ *           the last two words of the kernel (MOD, COLD)    124 bytes
+ *           and the mark "RVF1": two pages                    4 bytes
+ *   CTOP    the name of the program, written by TITLE        16 bytes
+ *   +16     saved words: a chain of blocks, each written by one SAVE
  *           (8 bytes of header and the words) or by APP! (8 bytes).  The
  *           block of a MARKER begins a page (64 bytes).  See "The
  *           dictionary in flash" in forth.S.
@@ -108,7 +120,7 @@
 #if SND_BEEP
     .globl snd_isr, beep_start
 #endif
-    .globl CTOP
+    .globl CTOP, GTAIL
 
     .text
 
@@ -130,15 +142,7 @@ _m3_terminal:
 #include "snd.S"
 #endif
     .balign 2
-_m4_font:
-font:
-    .include "font.inc"
-#if TERM_GFX
-    .include "gfx.inc"          /* codes 0x80..0xBF: must follow font.inc */
-#endif
-font_end:
-    .balign 2
 _m5_forth:
-#include "forth.S"
+#include "forth.S"              /* (with font.inc and gfx.inc: font .. font_end) */
 _m6_end:
 image_end:
