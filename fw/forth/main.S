@@ -64,8 +64,8 @@
  *                  top of stack is in a register.)
  *   0x720     224  return stack, growing down from 0x800: 32 cells for
  *                  Forth, and 2 x 48 bytes for the frames that the CPU
- *                  pushes when an interrupt is taken (the drivers never
- *                  nest interrupts, so one frame is in use at most).
+ *                  pushes when an interrupt is taken (two: the line
+ *                  interrupt can come in the middle of the buzzer's).
  *
  *   No stack is checked for overflow.  The return stack runs into the
  *   data stack, the data stack into the scratch area and the variables.
@@ -75,6 +75,7 @@
  *   0x0000  vector table (39 entries), reset code, clock and hardware
  *           setup, video, keyboard, terminal               2470 bytes
  *           font, 96 characters                             768 bytes
+ *           graphics, 64 characters (TERM_GFX)              512 bytes
  *           Forth kernel, padded to a multiple of 64       see "make sizes"
  *   CTOP    saved words: a chain of blocks, each written by one SAVE
  *           (8 bytes of header and the words) or by APP! (8 bytes).  See
@@ -97,6 +98,9 @@
     .globl image_end, vid_sled, DRV_RAM_BASE, DRV_RAM_END, DRV_RAM_SIZE
     .globl clock_init, drv_init, video_on, video_off, kbd_poll, kbd_key
     .globl term_emit, term_cls, term_at, kbd_isr, vid_frame_isr, main
+#if SND_BEEP
+    .globl snd_isr, beep_start
+#endif
     .globl CTOP
 
     .text
@@ -115,10 +119,16 @@ _m2_keyboard:
     .balign 2
 _m3_terminal:
 #include "term.S"
+#if SND_BEEP
+#include "snd.S"
+#endif
     .balign 2
 _m4_font:
 font:
     .include "font.inc"
+#if TERM_GFX
+    .include "gfx.inc"          /* codes 0x80..0xBF: must follow font.inc */
+#endif
 font_end:
     .balign 2
 _m5_forth:

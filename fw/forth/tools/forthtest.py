@@ -8,8 +8,10 @@
 #                     [--stock RV003eForth.bin] [--only NAME,...] [--quick]
 #                     [--jobs N] [-v]
 #        --only   scenarios to run (basic ram save errors video turnkey
-#                 marker cut words see bench); --quick: basic, save, see and
-#                 one cut
+#                 marker cut words see scratch names byaddr kit code
+#                 recurse gfx beep arrows paddle blocks trails rows bench);
+#                 --quick: basic, save, see, scratch, names, byaddr, kit,
+#                 code, recurse, gfx, beep, arrows and one cut
 #        -v       show all failed checks of a run, not just the first six
 #        ("make test" calls it)
 #
@@ -32,16 +34,47 @@
 #
 # The scenarios marked "both" run twice, with the simulator's two models of
 # a busy flash controller (CPU stalled / flash still readable).
+#
+# names holds the list of the words that have a name; byaddr uses the
+# addresses of BUILD_DIR/helpers.txt.
+#
+# gfx and beep also look at the picture (with the checks of
+# ../term/tools/simcheck.py: every scan line of a frame against the screen
+# buffer and the font) and at the buzzer pin (--pinlog).  arrows presses
+# the cursor keys (raw scan codes, --ps2).  paddle, blocks and trails type
+# the games of examples/ in, line by line as a user would, play them with
+# the players' keys, letters and cursor keys, and compare screen and tones
+# with what should happen; for blocks, which is played by one and by two,
+# the test has the game a second time, in Python.  All type gamekit.fth in
+# first.  They leave pictures in BUILD_DIR/../manual/ (default build
+# only).  rows types all four files in, one behind the other, and lets SEE
+# list every colon word of them: none may be longer than three rows of
+# the screen.
 
 import argparse
 import concurrent.futures
+import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zlib
 
 KEY_MS = 10
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_simcheck():
+    """The picture checks are those of the drivers' test (../term/tools)."""
+    spec = importlib.util.spec_from_file_location(
+        "simcheck", os.path.join(HERE, "..", "..", "term", "tools", "simcheck.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+simcheck = load_simcheck()
 
 
 class Failed(Exception):
@@ -107,16 +140,32 @@ class Build:
         self.cols, self.rows = s["VID_COLS"], s["VID_ROWS"]
         self.d0 = s["DRV_VARS"] & ~15           # dumps: driver variables, screen,
         self.d1 = s["RMAP"]                     # the Forth's user area, TIB, RAM dictionary
+        self.sim = simcheck.Build(bdir, emu, nm, False, name="forth", out="test")
+        self.manual = os.path.join(os.path.dirname(os.path.abspath(bdir)), "manual")
+        self.default = s["VID_COLS"] == 31 and not self.sim.unrolled
+
+
+# scan codes of the cursor keys (each follows E0), and the letters that
+# gamekit.fth's GKEY makes of their key codes
+ARROW_CODES = {"^": 0x75, "<": 0x6B, "_": 0x72, ">": 0x74}
+ARROW_LETTERS = {"^": "i", "<": "j", "_": "k", ">": "l"}
 
 
 class Session:
     """One simulator run: lines to type, times, expectations."""
 
-    def __init__(self, build, name, nostall=False, strict=True):
+    def __init__(self, build, name, nostall=False, strict=True, load=None, to=None):
         self.b = build
         self.name = name + ("-nostall" if nostall else "")
         self.nostall = nostall
         self.strict = strict
+        self.load = load            # flash image to start from (a file of another run)
+        self.dump_to = build.d1 if to is None else to
+        self.pins = False           # True: collect the edges of the buzzer pin
+        self.edges = []             # (cycle, level) of PC4
+        self.pics = []              # (file, dump numbers, what)
+        self.picres = []
+        self.key_ms = KEY_MS
         self.args = []
         self.dumps = []
         self.now = 350.0            # the banner is out long before
@@ -138,23 +187,40 @@ class Session:
         t = self.now if at is None else at
         self.args += ["--keys", "@%.1f:%s" % (t, text)]
         n = len(text.replace("\\\\", "\\").replace("\\e", "e").replace("\\b", "b").replace("\\r", "r"))
-        self.now = max(self.now, t + n * KEY_MS)
+        self.now = max(self.now, t + n * self.key_ms)
+
+    def arrow(self, which, at=None):
+        """Press and release a cursor key: "^", "<", "_" (down) or ">"."""
+        t = self.now if at is None else at
+        c = ARROW_CODES[which]
+        self.args += ["--ps2", "%.1f:E0,%02X,%.1f:E0,F0,%02X" % (t, c, t + 0.4 * self.key_ms, c)]
+        self.now = max(self.now, t + self.key_ms)
+
+    def press(self, text):
+        """Type letters and cursor keys (^ < _ >), as they come in text."""
+        for ch in text:
+            if ch in ARROW_CODES:
+                self.arrow(ch)
+            else:
+                self.keys(ch)
 
     def dump(self):
-        self.dumps.append("0x%X:%d@%.1f" % (self.b.d0, self.b.d1 - self.b.d0, self.now))
+        self.dumps.append("0x%X:%d@%.1f" % (self.b.d0, self.dump_to - self.b.d0, self.now))
         self.ndumps += 1
         return self.ndumps - 1
 
-    def t(self, line, out="ok", extra=0, shown=None, check=None, exact=True):
+    def t(self, line, out="ok", extra=0, shown=None, check=None, exact=True, blind=False):
         """Type a line and Enter.  The screen must end with the line as it
         shows (shown, default: as typed) followed by out.  check(vars, rows)
-        may examine the dump as well and return an error text."""
+        may examine the dump as well and return an error text.  blind: no
+        look at the screen after this line."""
         self.keys(line.replace("\\", "\\\\") + "\\r")
         self.now += self.allowance(line) + extra
         want = None
         if out is not None:
             want = squeeze((line if shown is None else shown) + out)
-        self.checks.append((self.dump(), want, line, check, exact))
+        if not blind:
+            self.checks.append((self.dump(), want, line, check, exact))
         self.now += 5
         if line.split() and line.split()[-1].lower() == "fast":
             self.fast = True
@@ -191,6 +257,50 @@ class Session:
         self.args += ["--snap", "%.1f:%s" % (self.now, path)]
         self.snaps.append((path, lit, what))
 
+    def picture(self, what, moving=False):
+        """The frame that is complete now must be what the screen buffer and
+        the font call for, scan line by scan line (simcheck.examine).  For a
+        screen that is changing, the frame may show any of four states of
+        the last 36 ms, cell by cell.  Returns the file name."""
+        path = os.path.join(self.b.out, "%s-pic%d.png" % (self.name, len(self.pics)))
+        if moving:
+            idx = [self.dump()]
+            for _ in range(3):
+                self.now += 12
+                idx.append(self.dump())
+        else:
+            self.now += 40
+            idx = [self.dump()]
+        self.args += ["--snap", "%.1f:%s" % (self.now, path)]
+        self.pics.append((path, idx, what))
+        self.now += 2
+        return path
+
+    def simulate(self, cmd, log, mode):
+        """Run the simulator; returns (exit status, its report).  With
+        self.pins the pin log is read as it comes and only the buzzer's
+        edges are kept (it has every pixel in it)."""
+        if not self.pins:
+            p = subprocess.run(cmd, capture_output=True)
+            text = p.stderr.decode("latin-1")
+            rc = p.returncode
+        else:
+            err = log + ".err"
+            with open(err, "wb") as ef:
+                p = subprocess.Popen(cmd + ["--pinlog", "/dev/stdout"], stdout=subprocess.PIPE, stderr=ef)
+                self.edges = []
+                for line in p.stdout:
+                    if b",PC4," in line:
+                        f = line.split(b",")
+                        self.edges.append((int(f[0]), int(f[3])))
+                rc = p.wait()
+            with open(err, "rb") as ef:
+                text = ef.read().decode("latin-1")
+            os.remove(err)
+        with open(log, mode) as f:
+            f.write(" ".join(cmd) + "\n" + text)
+        return rc, text
+
     # ------------------------------------------------------------------- run
     def run(self, extra_args=()):
         b = self.b
@@ -200,24 +310,29 @@ class Session:
         # simulation is deterministic).
         dumps, part = [], 0
         while True:
-            cmd = [b.emu, b.elf, "--ms", "%.0f" % (self.now + 20), "--key-ms", str(KEY_MS),
+            cmd = [b.emu, b.elf, "--ms", "%.0f" % (self.now + 20), "--key-ms", str(self.key_ms),
                    "--stats", "--save-flash", flash] + self.args + list(extra_args)
+            if self.load:
+                cmd += ["--load-flash", self.load]
             for d in self.dumps[32 * part:32 * part + 32]:
                 cmd += ["--dump", d]
             if self.strict:
                 cmd.append("--strict")
             if self.nostall:
                 cmd.append("--flash-nostall")
-            p = subprocess.run(cmd, capture_output=True)
-            text = p.stderr.decode("latin-1")
-            with open(os.path.join(b.out, self.name + ".log"), "w" if part == 0 else "a") as f:
-                f.write(" ".join(cmd) + "\n" + text)
-            if p.returncode != 0:
+            if part == 0:
+                rc, text = self.simulate(cmd, os.path.join(b.out, self.name + ".log"), "w")
+                self.text0 = text
+            else:
+                pins, self.pins = self.pins, False
+                rc, text = self.simulate(cmd, os.path.join(b.out, self.name + ".log"), "a")
+                self.pins = pins
+            if rc != 0:
                 tail = [l for l in text.splitlines() if l.startswith("ch32emu:")][-3:]
-                self.failures.append("simulator exit status %d: %s" % (p.returncode, " / ".join(tail)))
+                self.failures.append("simulator exit status %d: %s" % (rc, " / ".join(tail)))
             dumps += self.parse_dumps(text)
             part += 1
-            if 32 * part >= len(self.dumps) or p.returncode != 0:
+            if 32 * part >= len(self.dumps) or rc != 0:
                 break
         self.runs = part
         if len(dumps) < self.ndumps:
@@ -242,6 +357,21 @@ class Session:
                 self.failures.append("%s: no picture written" % what)
             elif png_has_white(path) != lit:
                 self.failures.append("%s: the picture is %s" % (what, "black" if lit else "not black"))
+        for path, idx, what in self.pics:
+            if idx[-1] >= len(dumps):
+                break
+            try:
+                r = b.sim.examine(path, [dumps[i] for i in idx])
+            except (simcheck.Failed, OSError) as e:
+                self.failures.append("%s: %s" % (what, e))
+                continue
+            self.picres.append(r)
+            if r["lit"] == 0:
+                self.failures.append("%s: the picture is black" % what)
+            elif r["bad"]:
+                self.failures.append("%s: %d dark, %d late, %d garbled, %d stray scan lines; first: %s"
+                                     % (what, r["dark"], r["late"], r["garbled"], r["stray"], r["first"]))
+        self.dumped = dumps
         res = Result(text, flash, b)
         for fn in self.final:
             err = fn(res)
@@ -916,13 +1046,16 @@ class SeeSession(Session):
         s.t(SEE_SQ + " save", "ok", extra=60)
         for name, src, want in self.group:
             s.t(src)
-        for where in ("RAM", "flash"):
+        for where in ("RAM", "flash", "flash after a power cycle"):
             for name, src, want in self.group:
                 s.page()
                 s.t("see " + name, None, extra=12 * len(want.split()),
                     check=self.seen(where, name, want))
             if where == "RAM":
                 s.t("save", "ok", extra=4 * sum(len(src) for _, src, _ in self.group))
+            elif where == "flash":
+                s.reset()
+                s.t("fast")
 
     def seen(self, where, name, want):
         def fn(v, rows):
@@ -930,8 +1063,8 @@ class SeeSession(Session):
             self.text[(where, name)] = got
             if got != want:
                 return "SEE of %s in %s prints %r, expected %r" % (name, where, got, want)
-            if where == "flash" and got != self.text.get(("RAM", name)):
-                return "SEE of %s prints another text from flash than from RAM" % name
+            if where != "RAM" and got != self.text.get(("RAM", name)):
+                return "SEE of %s prints another text from %s than from RAM" % (name, where)
         return fn
 
     def run(self, extra_args=()):
@@ -974,8 +1107,8 @@ class SeeSession(Session):
 
 
 def sc_see_misc(b):
-    """SEE of data words, constants, code and kernel words; the marks;
-    a listing longer than the screen."""
+    """SEE of data words, constants and kernel words; a word that a newer
+    one hides; a listing longer than the screen."""
     s = Session(b, "see-misc")
     s.t("fast")
     s.t(SEE_SQ + " : t7 $fc02 $8123fc02 -1022 100000 0 ;")
@@ -988,24 +1121,15 @@ def sc_see_misc(b):
     s.t("42 CONSTANT c1x", "ok", check=lambda v, rows: None
         if RamDict(b, v).body("c1x") == [0x9282, ("word", 42), ("word", 0)] else "42 CONSTANT c1x")
     s.page()
-    s.t("see here see ?", ": HERE DP @ ; : ? @ . ; ok")
     s.t("hex see t7 decimal", ": t7 FC02 8123FC02 FFFFFC02 186A0 0 ; ok", extra=100)
     s.t("see nosuch", "nosuch?")
-    s.t("see dup", None, check=lambda v, rows: None
-        if re.search(r"CODE DUP \\ %d +ok" % b.syms["DUP"], "".join(rows)) else "see dup")
-    s.t("see >r", None, check=lambda v, rows: None
-        if re.search(r"CODE >R \\ \d+ COMPILE-ONLY +ok", "".join(rows)) else "see >r")
+    # words of the kernel are not listed
+    s.t("1 2 see dup see here see then . .", "kernel kernel kernel 2 1 ok")
+    # a word that a newer one hides is shown by its address; ICREATE and
+    # MARKER words
     s.page()
-    s.t("see spaces", None, extra=100, check=lambda v, rows: None           # hand made, in the kernel
-        if re.fullmatch(r": SPACES 0 MAX >R \d+\? BEGIN SPACE THEN NEXT ;", see_text(rows))
-        else "see spaces: " + see_text(rows))
-    s.page()
-    s.t("see then", None, extra=100, check=lambda v, rows: None
-        if see_text(rows).endswith("; IMMEDIATE") else "see then: no IMMEDIATE")
-    # a word that a newer one hides; ICREATE and MARKER words
-    s.page()
-    s.t(": cube dup sq * ; : sq dup + ; see cube", "reDef sq : cube DUP sq? * ; ok", extra=60,
-        shown=": cube dup sq * ; : sq dup + ; see cube")
+    s.t(": cube dup sq * ; : sq dup + ; see cube", "reDef sq : cube DUP &$%X * ; ok" % (b.syms["CTOP"] + 14),
+        extra=60, shown=": cube dup sq * ; : sq dup + ; see cube")
     s.t("empty marker m1 icreate tb 1 , see m1 see tb", ": m1 MARKER : tb ICREATE ok", extra=60)
     s.t("empty depth .", "0 ok")
     # a definition longer than the screen: SEE waits, a key goes on, Esc ends
@@ -1079,6 +1203,1523 @@ def bench_stock(b):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
+
+# ------------------------------------------------- names, words by address
+# The words of the kernel that have a name.  ANS: those whose name is in
+# ANS Forth (X3.215-1994: CORE and its extension, DOUBLE, FACILITY,
+# PROGRAMMING-TOOLS, STRING); they all keep their names.
+ANS_NAMES = """
+ ! # #> #S #TIB ' ( * + +! +LOOP , - . ." .( .R .S / /MOD 0< 1+ 1- 2* 2/ 2DROP 2DUP : ; < <# = > >IN
+ >R ? ?DO ?DUP @ ABORT" ABS ACCEPT AGAIN ALIGNED ALLOT AND AT-XY BASE BEGIN BL C! C, C@ CELL+ CELLS
+ CHAR CMOVE CODE COMPILE, CONSTANT COUNT CR CREATE D+ DECIMAL DEPTH DNEGATE DO DROP DUMP DUP ELSE
+ EMIT EXECUTE EXIT FALSE FILL HERE HEX HOLD I IF J KEY LEAVE LITERAL LOOP LSHIFT MARKER MAX MIN MOD
+ MS NEGATE OR OVER PAD PAGE PICK QUERY QUIT R> R@ RECURSE REPEAT ROT RSHIFT SEE SIGN SPACE SPACES
+ SWAP THEN TIB TRUE TYPE U. U.R U< UM* UNLOOP UNTIL VARIABLE WHILE WORD WORDS XOR [ \\ ]
+""".split()
+OTHER_NAMES = """
+ $" ?KEY AFT APP! ARSHIFT BEEP BIC BINARY BIS BIT C,FLUSH C,INIT C@SIGNED COLD CP CURSOR DP EMPTY
+ END-CODE ENDIF FACTORY-RESET FAST FOR H! H, H@ H@SIGNED HI I! ICREATE IERASE NEXT NOT RESET RND
+ SAVE SCR SLOW U/MOD eForth
+""".split()
+# The names that this version took away (build/manual/removed-names.txt).
+REMOVED_NAMES = ["@EXECUTE", "HALIGNED", "'BOOT", "DIGIT", "EXTRACT", "DIGIT?", "NUMBER?", "TOKEN",
+                 "NAME>"]
+
+
+def kernel_names(b):
+    """The names in the kernel's dictionary, newest first, out of the image."""
+    img = open(os.path.join(b.dir, "forth.bin"), "rb").read()
+    na, out = b.syms["KLAST"], []
+    while na:
+        n = img[na] & 0x3F
+        out.append(img[na + 1:na + 1 + n].decode("latin-1"))
+        na = img[na - 2] | img[na - 1] << 8
+    return out
+
+
+def helper_list(b):
+    """BUILD_DIR/helpers.txt: {name: address text}."""
+    out = {}
+    with open(os.path.join(b.dir, "helpers.txt")) as f:
+        for line in f:
+            a, name = line.split()
+            out[name] = a
+    return out
+
+
+def sc_names(b, nostall=False):
+    """Which words have a name: the lists above against the kernel's
+    dictionary; every name is found, and SEE prints its one line for each;
+    the names taken away are unknown, and are in helpers.txt."""
+    names = kernel_names(b)
+    first = Session(b, "names1")
+    if sorted(names) != sorted(ANS_NAMES + OTHER_NAMES) or len(set(names)) != len(names):
+        a, c = set(names), set(ANS_NAMES + OTHER_NAMES)
+        first.failures.append("the kernel's names are not those of the test's lists: only in the kernel "
+                              "%s, only in the lists %s" % (sorted(a - c), sorted(c - a)))
+    try:
+        helpers = helper_list(b)
+    except (OSError, ValueError) as e:
+        helpers = {}
+        first.failures.append("helpers.txt: %s" % e)
+    for n, label in zip(REMOVED_NAMES, "ATEXE HALIGNED TBOOT DIGIT EXTRC DIGTQ NUMBQ TOKEN NAMET".split()):
+        if helpers.get(n) != "&$%04X" % b.syms[label]:
+            first.failures.append("helpers.txt has %s for %s, the build has it at $%04X"
+                                  % (helpers.get(n), n, b.syms[label]))
+    if any(n in helpers for n in names if n != 'ABORT"'):   # (its run time word has the same name)
+        first.failures.append("helpers.txt lists a word that has a name")
+    first.info.append("%d words with a name, %d of them ANS Forth names; %d inner words in helpers.txt"
+                      % (len(names), len(ANS_NAMES), len(helpers)))
+    # SEE of every name, as many to a line as fit (an unknown name would
+    # end the line with an error)
+    lines, line = [], ""
+    for n in names:
+        if len(line) + 5 + len(n) > 78 or line.count("see") == 8:
+            lines.append(line)
+            line = ""
+        line += " see " + n
+    lines.append(line)
+    out, s = [first], first
+    s.t("fast")
+    for k, line in enumerate(lines):
+        if len(s.checks) >= 14:
+            s = Session(b, "names%d" % (len(out) + 1))
+            out.append(s)
+            s.t("fast")
+        s.page()
+        s.t(line.strip().lower(), "kernel" * line.count("see") + "ok", extra=8 * line.count("see"))
+    # the names that are gone
+    s = Session(b, "names%d" % (len(out) + 1))
+    out.append(s)
+    for n in REMOVED_NAMES:
+        s.t("1 " + n.lower() if n != "DIGIT" else "1 36 digit", (n.lower() + "?"))
+        s.t("' " + n.lower(), (n.lower() + "?"))
+        if len(s.checks) >= 28:
+            s.page()
+    s.t("1 2 + .", "3 ok")
+    return out
+
+
+def sc_byaddr(b, nostall=False):
+    """Inner words by address: &$1234 typed and compiled, EXECUTE, H, and
+    COMPILE, ; what SEE shows of it and that this can be typed in again.
+    A second run calls a saved word by its address."""
+    try:
+        h = helper_list(b)
+    except (OSError, ValueError) as e:
+        s = Session(b, "byaddr")
+        s.failures.append("helpers.txt: %s" % e)
+        return s
+    p2, m2 = h["2+"], h["2-"]
+    t1 = ": t1 %s %s %s ;" % (p2, m2, p2)
+    use = "5 t1 . 5 t2 . 5 t3 . ."
+    out = "7 7 9 5 ok"
+
+    class ByAddr(Session):
+        def __init__(self):
+            Session.__init__(self, b, "byaddr")
+            self.addr = None
+            self.second = None
+
+        def run(self, extra_args=()):
+            Session.run(self, extra_args)
+            if self.failures or self.addr is None:
+                return self
+            # the same again as far as the SAVE, so T1 has the same address
+            # in flash; then a word that calls it by that address
+            x = Session(b, "byaddr-saved")
+            for line in common:
+                x.t(line)
+            x.t("save", "ok", extra=600)
+            x.t(": t4 5 &%d ; t4 ." % self.addr, "7 ok")
+            x.t("5 &$%X . see t4" % self.addr, "7 : t4 5 t1 ; ok", extra=200)
+            x.t("save", "ok", extra=600)
+            x.reset()
+            x.t("t4 .", "7 ok")
+            x.final.append(flash_clean)
+            x.run()
+            self.failures += ["(a saved word by address) " + f for f in x.failures]
+            self.checks += x.checks
+            self.now += x.now
+            return self
+
+    s = ByAddr()
+    common = [t1,
+              ": t2 [ %s h, ] ;" % p2[1:],
+              ": t3 [ ' dup compile, %s compile, ' t1 compile, ] ;" % p2[1:]]
+
+    def seen(want):
+        def fn(v, rows):
+            got = see_text(rows)
+            if got != want:
+                return "SEE prints %r, expected %r" % (got, want)
+        return fn
+
+    def same(v, rows):
+        d = RamDict(b, v)
+        if d.body("t1") != d.body("t1x") or len(d.body("t1")) != 5:
+            return "T1 typed in again from SEE's text compiles differently"
+
+    def addr(v, rows):
+        m = re.search(r"' t1 \. (\d+) +ok", "".join(rows))
+        if not m or not b.syms["CTOP"] < int(m.group(1)) < 0x4000:
+            return "no flash address for T1"
+        s.addr = int(m.group(1))
+
+    s.t("5 %s . 5 %s execute . 5 &%d ." % (p2, p2[1:], int(p2[2:], 16)), "7 7 7 ok")
+    for line in common:
+        s.t(line)
+    s.t(use, out)
+    s.page()
+    s.t("see t1", None, check=seen(t1), extra=200)
+    s.t(t1.replace("t1", "t1x"), "ok", check=same)          # SEE's text, typed in again
+    s.t("5 t1x .", "7 ok")
+    s.page()
+    s.t("see t3", None, check=seen(": t3 DUP %s t1 ;" % p2), extra=200)
+    # other prefixes go on working; forms that are no number; a name wins
+    s.t("%1010 . $1F . #12 .", "10 31 12 ok")
+    s.t("&", "&?")
+    s.t("&xyz", "&xyz?")
+    s.t(": bad &xyz", "&xyz?")
+    s.t(": &7 99 ; &7 . : t5 &7 ; t5 .", "99 99 ok")
+    s.page()
+    s.t("empty")
+    for line in common:
+        s.t(line)
+    s.t("save", "ok", extra=600)
+    s.t(use, out)
+    s.t("see t1", None, check=seen(t1), extra=200)
+    s.t("' t1 .", None, check=addr)
+    s.reset()
+    s.t(use, out)
+    s.t("see t1", None, check=seen(t1), extra=200)
+    s.page()
+    s.t("see t3", None, check=seen(": t3 DUP %s t1 ;" % p2), extra=200)
+    s.final.append(expect_words(["t3", "t2", "t1"]))
+    s.final.append(flash_clean)
+    return s
+
+
+# ------------------------------------------------------ graphics and buzzer
+def sc_gfx(b, nostall=False):
+    """Character codes 0x80..0xBF: EMIT, the picture, the cursor, scrolling."""
+    s = Session(b, "gfx")
+    n = 2 if b.cols >= 27 else 1                    # blanks between the glyphs of the chart
+    head = " " * (3 + n) + (" " * n).join("01234567")
+    want = [" %X" % (128 + 8 * k) + "".join(" " * n + chr(128 + 8 * k + i) for i in range(8))
+            for k in range(8)]
+
+    def chart(v, rows):
+        text = [r.rstrip() for r in rows]
+        for k in range(18):
+            w = head if k == 0 else want[k // 2 - 1].rstrip() if k % 2 == 0 else ""
+            if k < 16 and text[k] != w:
+                return "row %d is %r, expected %r" % (k, text[k], w)
+        if (v["row"], v["col"]) != (4, 3 + n):
+            return "cursor at row %d, column %d, expected on the first glyph of row 4" % (v["row"], v["col"])
+
+    def scrolled(v, rows):
+        text = [r.rstrip() for r in rows]
+        if want[4].rstrip() not in text:
+            return "the chart row of 0xA0 is not on the screen any more"
+        k = text.index(want[4].rstrip())
+        if k >= 9 or text[k:k + 7:2] != [w.rstrip() for w in want[4:8]]:
+            return "the chart did not scroll in one piece (row of 0xA0 now in row %d)" % k
+
+    s.t(': chart page ." %s"' % head, "")
+    s.t("8 0 do cr cr i 8 * 128 + dup hex .", "")
+    s.t("decimal 8 0 do %sdup i + emit loop" % ("space " * n), "")
+    s.t("drop loop ;")
+    # the chart, then the cursor parked on a glyph until a key comes
+    s.keys("chart %d 4 at-xy key drop 0 17 at-xy\\r" % (3 + n))
+    s.now += 900
+    s.look("chart", chart)
+    pic = s.picture("chart of the 64 graphics characters")
+    s.keys(" ")
+    s.now += 60
+    s.t("192 emit 255 emit 321 emit", "A ok")       # 0xC0.. are ignored; 0x141 is A
+    s.t("cr cr cr")
+    s.look("three more lines", scrolled)
+    s.picture("chart, scrolled")
+
+    def keep(res):
+        if b.default and os.path.exists(pic) and not s.failures:
+            os.makedirs(b.manual, exist_ok=True)
+            shutil.copyfile(pic, os.path.join(b.manual, "gfx-chart.png"))
+    s.final.append(keep)
+    return s
+
+
+def sc_scratch(b, nostall=False):
+    """The free part of the RAM dictionary, from CP @ up, as the scratch
+    memory of a program (README): the kernel leaves it alone unless
+    something is compiled."""
+    s = Session(b, "scratch")
+    s.t(": buf cp @ 64 + ;")
+    s.t(": fl buf 100 165 fill ;")
+    s.t(": ck 0 100 0 do buf i + c@ + loop . ;")
+    s.t("save", "ok", extra=600)
+    s.t("fl ck", "16500 ok")
+    s.page()
+    s.t("-123456789 . hex 7fffffff u. decimal 5 8 .r", "-123456789 7FFFFFFF 5 ok")
+    s.t("char A . ' buf drop 1 2 3 .s 2drop drop", "65 1 2 3 <sp ok")
+    s.t("nosuchword", "nosuchword?")
+    s.t("see buf", None)
+    s.t("words", None)
+    s.keys("\\e")
+    s.now += 60
+    s.page()
+    s.t("ck", "16500 ok")
+    # words that are not saved yet: BUF moves up with CP, they are not hit
+    s.t(": tw 2 * ;")
+    s.t("fl 21 tw . ck", "42 16500 ok")
+    s.t("save", "ok", extra=600)
+    s.t("fl 21 tw . ck", "42 16500 ok")
+    s.final.append(flash_clean)
+    return s
+
+
+def cursor_lit(b, png, dump):
+    """(cursor cell inverted, cursor cell plain) in a picture: one scan
+    line through the middle of the cursor's row."""
+    w, h, px = simcheck.read_png(png)
+    rows, crow, ccol = b.sim.screen_of(dump)
+    row = px[b.sim.vtop + (crow * 8 + 3) * 4]
+    return (row == b.sim.expected_line(rows[crow], 3, ccol, b.sim.x0, None),
+            row == b.sim.expected_line(rows[crow], 3, None, b.sim.x0, None))
+
+
+class Kit(Session):
+    """The kernel's words for games: SCR, CURSOR, RND.  Two runs that
+    differ by 3 ms in the moment one line is typed: RND must give other
+    numbers then."""
+
+    def __init__(self, build):
+        Session.__init__(self, build, "kit")
+        self.pair = [self.script("kit", 0), self.script("kit-later", 3)]
+
+    def script(self, name, wait):
+        b = self.b
+        s = Session(b, name)
+        sy = b.syms
+        blink = sy["vid_blink"]
+        s.letters = None
+
+        def stored(v, rows):
+            if rows[1][5] != "B" or rows[0].split() != ["66", "32", "ok"]:
+                return "5 1 SCR C! did not put a B into column 5 of row 1, or C@ did not read it"
+
+        def cur(want):
+            return lambda v, rows: None if v["mem"][1][blink - v["mem"][0]] == want else \
+                "the blink mask is %d, expected %d" % (v["mem"][1][blink - v["mem"][0]], want)
+
+        def letters(v, rows):
+            t = squeeze("".join(rows))
+            if len(t) != 62 or t[60:] != "ok" or not all("A" <= c <= "Z" for c in t[:60]):
+                return "expected 60 letters A..Z"
+            if len(set(t[:60])) < 12:
+                return "only %d different letters among 60" % len(set(t[:60]))
+            s.letters = t[:60]
+
+        def spread(v, rows):
+            n = [int(x) for x in re.findall(r"\d+", "".join(rows).rsplit("; r3", 1)[-1])]
+            if len(n) != 7 or sum(n) != 2100 or min(n) < 200 or max(n) > 400:
+                return "2100 x 7 RND: the seven numbers came %s times, expected about 300 each" % n
+
+        # RND first: nothing has used the SysTick counter yet (no MS, no BEEP)
+        s.t(": rl 60 0 do 26 rnd 65 + emit loop ;")
+        s.now += wait
+        s.t("page rl", None, check=letters, extra=200)
+        s.page()
+        s.t("1 rnd . 0 rnd 0 rnd = . 1000000 rnd 1000000 u< .", "0 0 -1 ok")
+        s.t(": r2 -1 2000 0 do 7 rnd 7 u< and loop . ; r2", "-1 ok", extra=2500)
+        s.t("create h 28 allot")
+        s.t(": r3 h 28 0 fill 2100 0 do 1 7 rnd cells h + +! loop", "", blind=True)
+        s.t("7 0 do i cells h + @ . loop ; r3", None, check=spread, extra=3000)
+        s.page()
+        # SCR
+        s.t("0 0 scr . 3 2 scr 0 0 scr - .", "%d %d ok" % (sy["vid_screen"], 2 * b.cols + 3))
+        s.t("%d %d scr 0 0 scr - ." % (b.cols - 1, b.rows - 1), "%d ok" % (b.cols * b.rows - 1))
+        s.t("page 66 5 1 scr c! 5 1 scr c@ . 0 0 scr c@ .", None, check=stored)
+        # CURSOR
+        shots = []
+        for f, want in (("0", 0), ("1", sy["VID_BLINK"]), ("0", 0), ("-5", sy["VID_BLINK"])):
+            s.t(f + " cursor", check=cur(want))
+            if f in "01":
+                for k in range(5):                  # (the cursor is on for 16 frames, off for 16)
+                    s.now += 110
+                    shots.append((f, len(s.pics)))
+                    s.picture("frame %d after %s CURSOR" % (k, f))
+
+        def blinks(res):
+            for f in "01":
+                lit = [cursor_lit(b, s.pics[k][0], s.dumped[s.pics[k][1][0]]) for g, k in shots if g == f]
+                inv, plain = sum(x for x, y in lit), sum(y for x, y in lit)
+                if f == "0" and (inv or plain != len(lit)):
+                    return "0 CURSOR: the cursor shows in %d of %d frames" % (inv, len(lit))
+                if f == "1" and not (inv and plain and inv + plain == len(lit)):
+                    return "1 CURSOR: the cursor shows in %d of %d frames, expected some" % (inv, len(lit))
+        s.final.append(blinks)
+        s.final.append(expect_erases(0))
+        return s
+
+    def run(self, extra_args=()):
+        for x in self.pair:
+            x.run()
+            self.failures += ["(%s) %s" % (x.name, f) for f in x.failures]
+            self.checks += x.checks
+            self.now += x.now
+            self.result = x.result
+        a, c = self.pair
+        if not self.failures and a.letters == c.letters:
+            self.failures.append("RND gave the same 60 numbers when the line was typed 3 ms later")
+        return self
+
+
+def sc_kit(b, nostall=False):
+    return Kit(b)
+
+
+# Machine code for the tests of CODE (README, "Machine code"):
+#   inc   addi x8,x8,1
+#   bits  mv x11,x8 / li x8,0 / 1: beqz x11,2f / andi x12,x11,1 /
+#         add x8,x8,x12 / srli x11,x11,1 / j 1b / 2:
+#   rp@   addi x9,x9,-4 / sw x8,0(x9) / mv x8,x2
+CODE_INC = "code inc $0405 h, end-code"
+CODE_BITS = ["code bits $85a2 h, $4401 h, $c591 h, $0015f613 ,",
+             "$9432 h, $8185 h, $bfdd h, end-code"]
+BITS_BYTES = bytes.fromhex("a285 0144 91c5 13f61500 3294 8581 ddbf 8281")
+
+
+def sc_code(b, nostall=False):
+    """CODE and END-CODE: words in machine code, typed in as opcodes."""
+    s = Session(b, "code")
+    use = "41 inc . 255 bits . $80000001 bits . 0 bits . t ."
+    out = "42 8 2 0 3 ok"
+
+    def seen(name):
+        def fn(v, rows):
+            t = squeeze("".join(rows))
+            k = t.rfind("see" + name)
+            if not t[k + 3 + len(name):].startswith("CODE" + name) or not t.endswith("ok"):
+                return "SEE %s does not show CODE %s" % (name, name)
+        return fn
+
+    def listed(v, rows):
+        if not squeeze("".join(rows)).split("words", 1)[-1].startswith("tbitsinc"):
+            return "WORDS does not begin with t bits inc"
+
+    s.t(CODE_INC)
+    for line in CODE_BITS:
+        s.t(line)
+    s.t(": t 5 inc inc bits ;")
+    s.t(use, out)
+    s.page()
+    s.t("see inc", None, check=seen("inc"), extra=300)
+    s.t("see bits", None, check=seen("bits"), extra=300)
+    s.t("words", None, check=listed, extra=600)
+    s.keys("\\e")
+    s.now += 60
+    s.page()
+    s.t("save", "ok", extra=600)
+    s.t(use, out)
+    # EMPTY takes an unsaved code word away, a MARKER word a saved one
+    s.t("code tmp $0409 h, end-code 1 tmp .", "3 ok")
+    s.t("empty")
+    s.t("tmp", "tmp?")
+    s.page()
+    s.t("marker mm")
+    s.t("code tmp $0409 h, end-code save", "ok", extra=600)
+    s.t("5 tmp .", "7 ok")
+    s.t("mm", "ok", extra=600)
+    s.t("tmp", "tmp?")
+    s.t(use, out)
+    s.page()
+    # a code word that was begun and not ended goes with the next error
+    s.t("code half $0405 h,")
+    s.t("nosuchword", "nosuchword?")
+    s.t("half", "half?")
+    s.reset()
+    s.t(use, out)
+    s.t("see bits", None, check=seen("bits"), extra=300)
+    s.t("words", None, check=listed, extra=600)
+    s.keys("\\e")
+    s.now += 60
+
+    def opcodes(res):
+        if BITS_BYTES not in res.flash[b.syms["CTOP"]:]:
+            return "the opcodes of BITS are not in the flash as they were typed"
+        if res.words() != ["t", "bits", "inc"]:
+            return "saved words: %s" % res.words()
+    s.final.append(opcodes)
+    s.final.append(flash_clean)
+    return s
+
+
+def sc_recurse(b, nostall=False):
+    """RECURSE, and how deep a word can call itself."""
+    s = Session(b, "recurse")
+    use = "5 fa . 10 fa . 20 su . g ."
+    out = "120 3628800 210 2 ok"
+
+    def seen(v, rows):
+        t = squeeze("".join(rows))
+        if not t.endswith(":faDUP1>IFDUP1-RECURSE*THEN;ok"):
+            return "SEE fa does not show the definition, with RECURSE"
+
+    s.t(": fa dup 1 > if dup 1- recurse * then ;")
+    s.t(": su dup if dup 1- recurse + then ;")
+    s.t(": g 1 ;")
+    s.t(": g g 1+ ;", None)                         # (calls the G before; "reDef g")
+    s.t(use, out)
+    s.t("see fa", None, check=seen, extra=600)
+    s.t(": fax DUP 1 > IF DUP 1- RECURSE * THEN ; 5 fax .", "120 ok")   # SEE's text again
+    s.page()
+    s.t("save", "ok", extra=600)
+    s.t(use, out)
+    s.t("see fa", None, check=seen, extra=600)
+    s.reset()
+    s.t(use, out)
+    s.t("see fa", None, check=seen, extra=600)
+    s.page()
+    # Depth.  Each level takes a cell of the return stack; an interrupt
+    # puts its 48 bytes below that, two of them while a tone is on, and
+    # what does not fit into the return stack lands on the oldest numbers
+    # of the data stack.  DZ waits at the deepest level, for interrupts.
+    s.t(": dz dup if 1- recurse else drop 3000 begin 1- dup", "", blind=True)
+    s.t("0 = until drop then ;")
+    s.page()
+    s.t("11 22 33 39 dz . . .", "33 22 11 ok", extra=250)       # 40 levels
+    s.t("11 22 33 3000 900 beep 29 dz . . .", "33 22 11 ok", extra=250)     # 30 levels, with a tone
+    s.now += 900
+
+    def deeper(v, rows):                            # 50 levels: the numbers are gone,
+        t = squeeze("".join(rows))                  # and the Forth still answers
+        if "332211" in t.rsplit("dz", 1)[-1] or not t.endswith("ok"):
+            return "50 levels deep: expected damage to the data stack, and ok"
+    s.t("11 22 33 49 dz . . .", None, check=deeper, extra=250)
+    s.t("1 2 + .", "3 ok")
+    s.final.append(flash_clean)
+    return s
+
+
+def tones(edges, gap_ms=30):
+    """The buzzer's edges, split where it was quiet for gap_ms."""
+    out = []
+    for e in edges:
+        if out and e[0] - out[-1][-1][0] < gap_ms * 48000:
+            out[-1].append(e)
+        else:
+            out.append([e])
+    return out
+
+
+def beep_half(hz):
+    """Half period of hz in CPU cycles, as BEEP rounds it."""
+    return 32 * (750000 // hz)
+
+
+def beep_edges(hz, ms):
+    """Edges of hz ms BEEP: it ends with the first one that goes down at or
+    after the time is over."""
+    n = -(-ms * 48000 // beep_half(hz))
+    return n + (n & 1)
+
+
+def tone_fault(t, hz, ms, jitter=None, what="tone", lame=False):
+    """None if the edges t are those of hz ms BEEP (starting high, ending
+    low), else what is wrong.  jitter: the most an edge may be off its
+    place, in cycles (edge to edge of the band).  lame: a build that
+    cannot keep up with this pitch while the screen is on - edges may be
+    left out, the length must still be right."""
+    n, half = beep_edges(hz, ms), beep_half(hz)
+    lv = [e[1] for e in t]
+    if not lv or lv[0] != 1 or lv[-1] != 0 or any(a == c for a, c in zip(lv, lv[1:])):
+        return "%s: the pin does not go high, low, ..., low" % what
+    if lame:
+        if len(t) > n or abs(t[-1][0] - t[0][0] - (n - 1) * half) > 2 * half + 24000:
+            return "%s: %d edges in %.2f ms, expected %d or fewer in %.2f ms" % (
+                what, len(t), (t[-1][0] - t[0][0]) / 48000.0, n, (n - 1) * half / 48000.0)
+        return None
+    if len(t) != n:
+        return "%s: %d edges, expected %d" % (what, len(t), n)
+    mean = (t[-1][0] - t[0][0]) / (len(t) - 1)
+    if abs(mean - half) > max(half * 0.0005, 3000 / (len(t) - 1)):  # (an edge can be 2 scan lines late)
+        return "%s: half period %.1f cycles, expected %d" % (what, mean, half)
+    if jitter is not None and tone_jitter(t, hz) > jitter:
+        return "%s: edges up to %d cycles off their places, expected %d at most" % (
+            what, tone_jitter(t, hz), jitter)
+    return None
+
+
+def tone_jitter(t, hz):
+    dev = [e[0] - t[0][0] - k * beep_half(hz) for k, e in enumerate(t)]
+    return max(dev) - min(dev)
+
+
+def sc_beep(b, nostall=False):
+    """BEEP: pitch, length, silence, a tone cut off by the next; MS, the
+    picture and the keyboard while a tone is on; FAST; SAVE."""
+    s = Session(b, "beep")
+    s.pins = True
+    # an edge waits for the rest of a scan line: of the next one at 31
+    # columns, of the one after it at 23, where the rests are shorter; and
+    # the 23 column build with the looped pixel routine cannot keep up with
+    # tones above 2 kHz while the screen is on (snd.S)
+    late = b.sim.period * (1 if b.cols == 31 else 2) + 150
+    lame = b.cols != 31 and not b.sim.unrolled
+    slow = 3 if b.cols == 31 else 6                 # ms that a BEEP or two may take
+    s.t("1000 200 beep")
+    s.now += 230
+    s.t(": m 2000 2 beep 250 ms 3000 2 beep ; m", extra=300)
+    s.now += 60
+    s.t(": r 500 1000 beep 300 ms 4000 50 beep ; r", extra=330)
+    s.now += 110
+    s.t(": q 800 2000 beep 100 ms 0 0 beep ; q", extra=130)
+    s.now += 60
+    s.t("0 100 beep 100 0 beep")
+    s.now += 60
+    s.t("440 2500 beep")
+    t6 = s.now
+    for k in range(3):
+        s.picture("frame %d during a tone" % k)
+        s.now += 9
+    t0 = s.now
+    s.keys("11111 22222 + .")                       # typed while the tone is on ...
+    s.now = t0 + 15
+    for k in range(3):
+        s.picture("frame %d while keys come in during a tone" % k, moving=True)
+        s.now += 5
+    s.now = max(s.now, t0 + 150)
+    s.keys("\\r")
+    s.now += 150
+
+    def typed(v, rows):
+        if not squeeze("".join(rows)).endswith("11111 22222 + . 33333 ok".replace(" ", "")):
+            return "the line typed during the tone did not come out right"
+    s.look("11111 22222 + . (typed during a tone)", typed)
+    s.now = max(s.now, t6 + 2600)
+    s.t("fast 2000 100 beep 200 ms slow", extra=220)
+    s.now += 60
+    s.t(": z 1 ; 1000 400 beep save", extra=120)
+    s.now += 450
+
+    def judge(res):
+        ts = tones(s.edges)
+        if len(ts) != 8:
+            return "%d tones on the buzzer pin, expected 8 (edges: %s)" % (len(ts), [len(t) for t in ts])
+        t1, t2, t3, t4, t5, t6, t7, t8 = ts
+        # 500 Hz for 300 ms, then cut off by a tone of 4000 Hz (if the pin
+        # was high, BEEP itself took it low: one edge more)
+        n4 = len(t4) if lame else beep_edges(4000, 50)
+        if lame:
+            n4 = len(t4) - next((k for k in range(len(t4) - 1) if t4[k + 1][0] - t4[k][0] < 40000), 0)
+        split = len(t4) - n4
+        d = (t3[0][0] - t2[0][0]) / 48000.0
+        len8 = (t8[-1][0] - t8[0][0]) / 48000.0
+        gap8 = max(c[0] - a[0] for a, c in zip(t8, t8[1:])) / 48000.0
+        errs = [
+            tone_fault(t1, 1000, 200, jitter=late, what="1000 200 BEEP"),
+            tone_fault(t2, 2000, 2, what="2000 2 BEEP"),
+            tone_fault(t3, 3000, 2, what="3000 2 BEEP", lame=lame),
+            # (BEEP itself, a multiplication and a division, takes 1 to 5 ms with the screen on)
+            None if 249.8 <= d <= slow + 250 else "250 MS, then BEEP, took %.2f ms" % d,
+            None if 298 <= split <= 2 * slow + 300 else
+            "500 Hz for 300 MS, then cut off: %d edges, expected 300 and a few" % split,
+            tone_fault(t4[split:], 4000, 50, what="4000 50 BEEP after a tone", lame=lame),
+            None if 158 <= len(t5) <= 3 * slow + 160 and t5[-1][1] == 0 else
+            "800 Hz stopped by 0 0 BEEP after 100 MS: %d edges, last level %d" % (len(t5), t5[-1][1]),
+            tone_fault(t6, 440, 2500, jitter=late, what="440 2500 BEEP"),
+            tone_fault(t7, 2000, 100, jitter=200, what="2000 100 BEEP, screen off"),
+            # the CPU stands still while SAVE writes: edges are left out, the length stays
+            # (the first edge can be 3 ms late as well)
+            None if 400 <= len(t8) <= 800 and t8[-1][1] == 0 and gap8 < 4.5 and 396 <= len8 <= 401.5 else
+            "tone during SAVE: %d edges in %.2f ms, last level %d, longest pause %.2f ms" % (
+                len(t8), len8, t8[-1][1], gap8),
+        ]
+        errs = [e for e in errs if e]
+        if errs:
+            return "; ".join(errs)
+        m = re.search(r"over the run.*line period (\d+)\.\.(\d+) cycles", res.text)
+        if not m or m.group(1) != m.group(2):
+            return "the line period changed during the run"
+        lat = re.search(r"irq 38 .*latency min/avg/max \d+/[\d.]+/(\d+)", res.text)
+        s.info.append("BEEP, screen on: edges up to %.1f us late (a scan line is %.1f us); screen off: "
+                      "%.1f us.  250 MS and the next BEEP took %.2f ms.  Line interrupt entered at most %s cycles after its "
+                      "request; %d frames checked during tones, none with a late or dark scan line."
+                      % (max(tone_jitter(t1, 1000), tone_jitter(t6, 440)) / 48.0, b.sim.period / 48.0,
+                         tone_jitter(t7, 2000) / 48.0, d, lat.group(1) if lat else "?", len(s.picres)))
+    s.final.append(judge)
+    return s
+
+
+# -------------------------------------------------------------------- games
+def fth_lines(name):
+    """The lines of a source file in ../examples that a user types in: all
+    but the empty ones and the comments."""
+    path = os.path.join(HERE, "..", "examples", name)
+    with open(path, encoding="ascii") as f:
+        lines = [l.rstrip("\n") for l in f]
+    long = [l for l in lines if len(l) > 80]
+    return [l for l in lines if l.strip() and not l.startswith("\\")], long
+
+
+class Typed(Session):
+    """Types a source file as a user would, line by line through the PS/2
+    keyboard.  Looks at the screen after every line that ends a definition
+    (inside a colon definition the Forth prints no ok).  Notes how full
+    the RAM dictionary is before each SAVE and what the SAVE added to the
+    flash."""
+
+    def __init__(self, build, name, source, load=None):
+        Session.__init__(self, build, name, load=load)
+        self.parts = []             # [RAM dictionary bytes, flash bytes] per SAVE
+        self.data = None            # data space taken
+        lines, long = fth_lines(source)
+        if long:
+            self.failures.append("%s has lines of more than 80 characters" % source)
+        inside = False
+        sy = build.syms
+        for line in lines:
+            w = line.split()
+            if w[0] == ":":
+                inside = True
+            if inside and w[-1] == ";":
+                inside = False
+            if w == ["SAVE"]:
+                part = [0, 0, 0]
+                self.parts.append(part)
+
+                def before(v, rows, part=part):
+                    part[0] = v["CP"] - sy["RDICT"]
+                    part[2] = v["FCP"]
+                    if part[0] > sy["RDICT_SIZE"]:
+                        return "RAM dictionary over full"
+
+                def after(v, rows, part=part):
+                    part[1] = v["FCP"] - part[2]
+                    if v["CP"] != sy["RDICT"]:
+                        return "the RAM dictionary is not empty after SAVE"
+                    self.data = v["DP"]
+                    self.result_fcp = v["FCP"]
+                self.look("before SAVE", before)
+                self.t(line, "ok", extra=1.6 * sy["RDICT_SIZE"], check=after)
+            else:
+                self.t(line, "" if inside else "ok", blind=inside, extra=12 * len(w) + 2 * len(line))
+
+    def summary(self, dp0):
+        return "%s; in all %d bytes of flash, %d of data space" % (
+            ", ".join("part %d: %d bytes of RAM dictionary (%d in flash)" % (k + 1, p[0], p[1])
+                      for k, p in enumerate(self.parts)), sum(p[1] for p in self.parts), self.data - dp0)
+
+
+class Game(Session):
+    """A game from ../examples: one run types gamekit.fth in and saves it,
+    the next one the game's source; a third starts from that flash and
+    plays."""
+
+    def __init__(self, build, name, source):
+        Session.__init__(self, build, name)
+        self.kit = Typed(build, name + "-kit", "gamekit.fth")
+        self.typing = Typed(build, name + "-typed", source, load=os.path.join(build.out, name + "-kit.flash"))
+        self.play = Session(build, name + "-play", load=os.path.join(build.out, name + "-typed.flash"),
+                            to=build.syms["VTOP"])
+        self.play.pins = True
+
+    def run(self, extra_args=()):
+        for x, what in ((self.kit, "typing gamekit.fth"), (self.typing, "typing"), (self.play, "playing")):
+            x.run()
+            self.failures += ["(%s) %s" % (what, f) for f in x.failures]
+            self.checks += x.checks
+            self.now += x.now
+            self.result = x.result
+            self.info += x.info
+            if x.failures:
+                break
+        return self
+
+
+def cells_with(rows, code):
+    return [(x, y) for y, r in enumerate(rows) for x, ch in enumerate(r) if ord(ch) == code]
+
+
+def paddle_court(b):
+    """Check: the screen of PADDLE before the first serve."""
+    def fn(v, rows):
+        bats = cells_with(rows, 190)
+        if bats != [(1, 8), (29, 8), (1, 9), (29, 9), (1, 10), (29, 10)]:
+            return "bats at %s" % bats
+        if cells_with(rows, 166) != [(15, 9)]:
+            return "ball at %s, expected in the middle" % cells_with(rows, 166)
+        if rows[1] != chr(156) * 31 or rows[17] != chr(156) * 31:
+            return "no border lines"
+        if len(cells_with(rows, 171)) != 14 or any(x != 15 for x, y in cells_with(rows, 171)):
+            return "no net"
+        if rows[0].split() != ["0", "0"]:
+            return "score line %r" % rows[0]
+        if v["mem"][1][b.syms["vid_blink"] - v["mem"][0]] != 0:
+            return "cursor not hidden"
+    return fn
+
+
+def block_cells_in(rows, p, code):
+    x0 = 1 + 19 * p
+    return set((x, y) for y in range(1, 17) for x in range(10) if ord(rows[y][x0 + x]) == code)
+
+
+def blocks_help(b):
+    """Check: the first screen of BLOCKS."""
+    def fn(v, rows):
+        text = [r.rstrip() for r in rows]
+        if text[0] != "BLOCKS":
+            return "row 0 is %r" % text[0]
+        for want in ("MOVE TURN DROP", "LEFT  A D   W    S", "RIGHT J L   I    K", "CURSOR KEYS", "SPACE", "ESC"):
+            if not any(want in r for r in text):
+                return "%r is not on the first screen" % want
+        ask = [r for r in text if r]
+        if ask[-1] != "1 OR 2 PLAYERS?":
+            return "the last line is %r" % ask[-1]
+    return fn
+
+
+def blocks_frame(b, n):
+    """Check: the screen of BLOCKS for n players has n framed wells and the
+    heading of the panel, and no cursor."""
+    def fn(v, rows):
+        for p in range(2):
+            x0 = 19 * p
+            lines = [rows[0][x0:x0 + 12], rows[17][x0:x0 + 12]] + [rows[y][x0] + rows[y][x0 + 11]
+                                                                   for y in range(1, 17)]
+            want = [chr(154) + chr(156) * 10 + chr(150), chr(153) + chr(156) * 10 + chr(149)] + [chr(147) * 2] * 16
+            if p < n and lines != want:
+                return "the frame of well %d is not complete" % (p + 1)
+            if p >= n and any(ord(ch) in (147, 149, 150, 153, 154, 156) for l in lines for ch in l):
+                return "one player, but there is a frame for a second well"
+        if rows[1][14 - n:19] .rstrip() != "NEXT":
+            return "no heading NEXT in row 1, column %d" % (14 - n)
+        if v["mem"][1][b.syms["vid_blink"] - v["mem"][0]] != 0:
+            return "cursor not hidden"
+    return fn
+
+
+def sc_paddle(b, nostall=False):
+    """examples/paddle.fth, typed in and played by two."""
+    g = Game(b, "paddle", "paddle.fth")
+    s = g.play
+    if b.cols != 31:
+        return []                                   # the games are laid out for 31 columns
+    blink = b.syms["vid_blink"]
+    start = paddle_court(b)
+
+    def rally(v, rows):
+        ball = cells_with(rows, 166)
+        if len(ball) != 1 or ball[0] == (15, 9):
+            return "ball at %s: it has not moved" % ball
+        if rows[0].split() != ["0", "0"]:
+            return "score line %r" % rows[0]
+
+    def moved(v, rows):
+        l = [y for x, y in cells_with(rows, 190) if x == 1]
+        r = [y for x, y in cells_with(rows, 190) if x == 29]
+        if l != [14, 15, 16]:
+            return "left bat in rows %s, expected at the bottom (key S)" % l
+        if len(r) != 3 or r[0] >= 8 or r[2] - r[0] != 2:
+            return "right bat in rows %s, expected above the middle (cursor up, then left)" % r
+        s.right = r
+
+    def points(v, rows):
+        n = [int(x) for x in rows[0].split()]
+        if len(n) != 2 or min(n) < 1 or abs(n[0] - n[1]) > 1:
+            return "score line %r: with both bats out of the way each side should have scored" % rows[0]
+        r = [y for x, y in cells_with(rows, 190) if x == 29]
+        if r != s.right:
+            return "the right bat moved after its stop key: rows %s, then %s" % (s.right, r)
+
+    def ended(v, rows):
+        if "ok" not in rows[0]:
+            return "no ok after Esc"
+        s.score = [int(x) for x in re.findall(r"\d+", rows[0])]
+        if v["mem"][1][blink - v["mem"][0]] != 16:
+            return "cursor not switched on again"
+
+    s.keys("paddle\\r")
+    s.now += 500
+    s.look("PADDLE", start)
+    s.picture("the game before the first serve")
+    s.now += 1500                                   # the ball is on its way
+    pic = s.picture("the game in play", moving=True)
+    s.look("the rally", rally)
+    s.now += 2500                                   # ... and has been returned by both
+    s.keys("s")                                     # left bat down, out of the way;
+    s.arrow("^")                                    # right bat up (cursor key, as I) ...
+    s.now += 60
+    s.arrow("<")                                    # ... and stop (as J)
+    s.now += 700
+    s.look("bats after S, cursor up, cursor left", moved)
+    s.now += 5500
+    s.look("points", points)
+    s.keys("\\e")
+    s.now += 200
+    s.look("Esc", ended)
+
+    def judge(res):
+        ts = tones(s.edges)
+        bat = [t for t in ts if tone_fault(t, 880, 20, what="") is None]
+        pt = [t for t in ts if tone_fault(t, 220, 200, what="") is None]
+        if len(bat) < 2:
+            return "%d tones of 880 Hz, 20 ms (ball on bat), expected 2 or more (tones: %s)" % (
+                len(bat), [len(t) for t in ts])
+        if len(pt) != sum(s.score) or len(s.score) != 2:
+            return "%d tones of 220 Hz, 200 ms (a point), but the score is %s" % (len(pt), s.score)
+        if b.default and os.path.exists(pic):
+            os.makedirs(b.manual, exist_ok=True)
+            shutil.copyfile(pic, os.path.join(b.manual, "paddle.png"))
+        g.info.append("gamekit.fth: " + g.kit.summary(b.syms["DPP"]))
+        g.info.append("paddle.fth: " + g.typing.summary(g.kit.data))
+        g.info.append("  played: ball on bat %d times (880 Hz), final score %d : %d (as many tones of "
+                      "220 Hz), %d frames checked" % (len(bat), s.score[0], s.score[1], len(s.picres)))
+    s.final.append(judge)
+    return g
+
+
+# The falling-block game (examples/blocks.fth) again, in Python.  The
+# pieces come from RND, which nobody can foretell: the test plays in
+# rounds.  Each round is a run from the start with the keys of all rounds
+# before (the simulator repeats itself exactly), then the keys for the two
+# pieces of each player that the round before has shown: the falling one
+# and the next one.  The model says where the keys should put them; the
+# wells on the screen are compared with the model's after every round.
+BLOCK_SHAPES = [0xA965, 0x7654, 0x9654, 0x9865, 0xA954, 0x8654, 0xA654]
+BLOCK_KEYS = "adwsjlik"                             # left right turn drop, for each player
+BLOCK_SETS = ["adws", "jlik", "<>^_"]               # ... and the right player's cursor keys
+
+
+def block_cells(t, r, x, y):
+    out = []
+    for k in range(4):
+        n = BLOCK_SHAPES[t] >> (4 * k) & 15
+        dx, dy = (n & 3) - 1, (n >> 2) - 1
+        for _ in range(r & 3):
+            dx, dy = -dy, dx
+        out.append((x + dx, y + dy))
+    return out
+
+
+class BlockModel:
+    def __init__(self, n=2):
+        self.n = n                                  # players
+        self.well = [set(), set()]
+        self.rows = [0, 0]
+        self.next = [None, None]                    # shapes; None: not known yet
+        self.cur = [None, None]                     # [shape, turns, x, y]
+        self.landings = 0
+        self.cleared = 0                            # landings that completed a row
+
+    def clone(self):
+        m = BlockModel(self.n)
+        m.well = [set(w) for w in self.well]
+        m.rows = list(self.rows)
+        m.next = list(self.next)
+        m.cur = [c and list(c) for c in self.cur]
+        m.landings, m.cleared = self.landings, self.cleared
+        return m
+
+    def shown(self, now, nxt):
+        """The pieces that a run has shown."""
+        self.cur = [[t, 0, 4, 2] for t in now]
+        self.next = list(nxt)
+
+    def fits(self, p, t, r, x, y):
+        return all(0 <= cx <= 9 and 1 <= cy <= 16 and (cx, cy) not in self.well[p]
+                   for cx, cy in block_cells(t, r, x, y))
+
+    def key(self, ch):
+        """One key press, as ACT in blocks.fth."""
+        i = BLOCK_KEYS.index(ARROW_LETTERS.get(ch, ch))
+        p, a = (i >> 2) & (self.n - 1), i & 3
+        c = self.cur[p]
+        if a < 2:
+            if self.fits(p, c[0], c[1], c[2] + 2 * a - 1, c[3]):
+                c[2] += 2 * a - 1
+        elif a == 2:
+            if c[0] and self.fits(p, c[0], c[1] + 1, c[2], c[3]):
+                c[1] += 1
+        else:
+            while self.fits(p, c[0], c[1], c[2], c[3] + 1):
+                c[3] += 1
+            self.land(p)
+
+    def land(self, p):
+        c = self.cur[p]
+        w = self.well[p]
+        w.update(block_cells(*c))
+        self.landings += 1
+        n = 0
+        for y in range(1, 17):
+            if all((x, y) in w for x in range(10)):
+                n += 1
+                w = set((cx, cy + 1 if cy < y else cy) for cx, cy in w if cy != y)
+        self.well[p] = w
+        self.rows[p] += n
+        self.cleared += 1 if n else 0
+        self.cur[p] = None if self.next[p] is None else [self.next[p], 0, 4, 2]
+        self.next[p] = None
+
+    def height(self, p):
+        return 17 - min([y for x, y in self.well[p]] + [17])
+
+    def state(self, p, rows0):
+        """How good the well of player p is: rows completed since rows0,
+        then few holes, then even, then low."""
+        w = self.well[p]
+        tops = [min([y for x, y in w if x == c] + [17]) for c in range(10)]
+        holes = sum(1 for c in range(10) for y in range(tops[c], 17) if (c, y) not in w)
+        bumps = sum(abs(a - c) for a, c in zip(tops, tops[1:]))
+        return (self.rows[p] - rows0) * 1000 - 40 * holes - 3 * bumps - 5 * self.height(p)
+
+    def plan(self, p, ks=None, rows0=None):
+        """Keys that put the piece of player p where it leaves the well in
+        the best state - after the piece that comes next, if that one is
+        known, has been put in its best place too.  ks: the set of keys to
+        use (BLOCK_SETS).  Returns (state, keys)."""
+        left, right, turn, drop = BLOCK_SETS[p if ks is None else ks]
+        rows0 = self.rows[p] if rows0 is None else rows0
+        best = None
+        for turns in range(4 if self.cur[p][0] else 1):
+            for shift in range(-5, 6):
+                keys = turn * turns + (right if shift > 0 else left) * abs(shift) + drop
+                m = self.clone()
+                for ch in keys:
+                    m.key(ch)
+                score = m.plan(p, ks, rows0)[0] if m.cur[p] else m.state(p, rows0)
+                score -= len(keys)
+                if best is None or score > best[0]:
+                    best = (score, keys)
+        return best
+
+
+class Blocks(Session):
+    """examples/blocks.fth, typed in behind gamekit.fth and paddle.fth (all
+    three are in flash together) and played by one and by two."""
+
+    def __init__(self, build):
+        Session.__init__(self, build, "blocks")
+        b = build
+        f = lambda n: os.path.join(b.out, n + ".flash")
+        self.kit = Typed(b, "blocks-kit", "gamekit.fth")
+        self.pre = Typed(b, "blocks-pre", "paddle.fth", load=f("blocks-kit"))
+        self.typing = Typed(b, "blocks-typed", "blocks.fth", load=f("blocks-pre"))
+        self.flash = f("blocks-typed")
+
+    def game(self, name, n):
+        """A run that starts the game for n players; the key that starts the
+        pieces comes at the same moment in all runs."""
+        s = Session(self.b, name, load=self.flash, to=self.b.syms["VTOP"])
+        s.key_ms = 30               # a tick of the game is 40 ms, the keyboard ring holds 5 keys
+        s.keys("blocks\\r")
+        s.now += 900                                # the first screen
+        s.keys(str(n), at=s.now + 100)
+        s.now = s.now - s.key_ms + 300
+        return s
+
+    def well(self, rows, p, code):
+        return block_cells_in(rows, p, code)
+
+    def take(self, x, what):
+        self.failures += ["(%s) %s" % (what, f) for f in x.failures]
+        self.checks += x.checks
+        self.now += x.now
+        self.result = x.result
+        return not x.failures
+
+    def data(self, v):
+        """The players' 16 bytes: the first of G, which is the first thing
+        in the variable space."""
+        a, d = v["mem"]
+        g = self.b.syms["DPP"]
+        return d[g - a:g + 16 - a]
+
+    def panel(self, rows, n, y, name):
+        """The number behind name in row y of the panel, or None."""
+        w = rows[y][14 - n:19 if n == 2 else 31].split()
+        return int(w[1]) if len(w) == 2 and w[0] == name and w[1].isdigit() else None
+
+    def wells(self, m, seen, best=0):
+        """Check: the screen is what the model m says."""
+        n = m.n
+
+        def fn(v, rows):
+            f = self.data(v)
+            seen["now"], seen["next"] = [f[3], f[11]], [f[4], f[12]]
+            if max(seen["now"] + seen["next"]) > 6:
+                return "shapes %s, next %s: not 0..6" % (seen["now"], seen["next"])
+            for p in range(n):
+                got = self.well(rows, p, 189)
+                if got != m.well[p]:
+                    return "well %d: settled cells %s, the model has %s" % (
+                        p + 1, sorted(got - m.well[p]), sorted(m.well[p] - got))
+                fall = self.well(rows, p, 188)
+                want = block_cells(seen["now"][p], 0, 4, 0)
+                if len(fall) != 4 or len(set((x - a, y - c) for (x, y), (a, c) in
+                                             zip(sorted(fall), sorted(want)))) != 1:
+                    return "well %d: falling piece at %s, expected shape %d" % (p + 1, sorted(fall), seen["now"][p])
+                seen["fall"] = sorted(fall)
+                x0, x, y = 1 + 19 * p, 14 - n - 16 * p, 2 + 2 * p
+                if any(ord(rows[cy][x0 + cx]) != 188 for cx, cy in block_cells(seen["next"][p], 0, x, y)):
+                    return "the next piece of player %d (shape %d) is not shown" % (p + 1, seen["next"][p])
+                if self.panel(rows, n, 11 + 2 * p, "ROWS") != m.rows[p]:
+                    return "rows of player %d: row %d is %r, the model has %d" % (
+                        p + 1, 11 + 2 * p, rows[11 + 2 * p][12:].rstrip(), m.rows[p])
+            want = [("SPEED", 7, min(9, 1 + sum(m.rows) // 8))]
+            if n == 1:
+                want += [("PIECES", 9, m.landings + 1), ("BEST", 13, max(best, m.rows[0]))]
+            for name, y, num in want:
+                if self.panel(rows, n, y, name) != num:
+                    return "row %d of the panel is %r, expected %s %d" % (y, rows[y][12:].rstrip(), name, num)
+        return fn
+
+    def play(self, n, m, seen, name, bursts, last):
+        """One run for n players: the keys of bursts, then the screen against
+        the model.  last: with pictures, the tones, pause and Esc; for one
+        player a second game after that, which must show the best."""
+        b = self.b
+        s = self.game(name, n)
+        s.pins = last
+        for keys in bursts:
+            s.press(keys)
+            s.now += 180                            # the drop, the rows, the next piece
+        s.now += 100
+        pic = s.picture("the game in play", moving=True) if last else None
+        s.look("after %d pieces" % len(bursts), self.wells(m, seen))
+        if last:
+            s.picture("the wells after %d pieces" % len(bursts), moving=True)
+            if n == 1:
+                # --- Space halts the game, any key lets it go on -----------
+                def halted(v, rows):
+                    if rows[17][13:18] != "PAUSE":
+                        return "no PAUSE in row 17 after Space"
+                    seen["halt"] = sorted(self.well(rows, 0, 188))
+
+                def still(v, rows):
+                    if sorted(self.well(rows, 0, 188)) != seen["halt"] or rows[17][13:18] != "PAUSE":
+                        return "the piece moved while the game was halted"
+
+                def goes(v, rows):
+                    f = sorted(self.well(rows, 0, 188))
+                    if rows[17][13:18] != "     ":
+                        return "PAUSE still shown after a key"
+                    if len(f) != 4 or f == seen["halt"] or [x for x, y in f] != [x for x, y in seen["halt"]]:
+                        return ("the piece was at %s when the game was halted, and is at %s after a key: it "
+                                "should only have fallen" % (seen["halt"], f))
+                s.keys(" ")
+                s.now += 100
+                s.look("Space", halted)
+                s.now += 900
+                s.look("0.9 s later", still)
+                s.keys("d")                         # (the key that ends the pause moves nothing)
+                s.now += 700
+                s.look("after a key", goes)
+            s.keys("\\e")
+            s.now += 200
+            s.look("Esc", lambda v, rows: None if "ok" in rows[16] else "no ok after Esc")
+            if n == 1:
+                # --- the best is kept for the next game ----------------------
+                s.keys("blocks\\r")
+                s.now += 900
+                s.keys("1")
+                s.now += 300
+                s.look("a second game", self.wells(BlockModel(1), {}, best=m.rows[0]))
+                s.keys("\\e")
+                s.now += 200
+
+            def judge(res):
+                ts = tones(s.edges, gap_ms=20)
+                row = [t for t in ts if tone_fault(t[-120:], 1500, 40, what="") is None]
+                blip = [t for t in ts if tone_fault(t, 200, 15, what="") is None]
+                if len(ts) != m.landings or len(row) != m.cleared or len(blip) != m.landings - m.cleared:
+                    return ("%d tones, %d of them 200 Hz blips and %d ending with 40 ms of 1500 Hz; the "
+                            "model has %d landings, %d of them with a row"
+                            % (len(ts), len(blip), len(row), m.landings, m.cleared))
+                if b.default and os.path.exists(pic):
+                    os.makedirs(b.manual, exist_ok=True)
+                    shutil.copyfile(pic, os.path.join(b.manual, "blocks%d.png" % n))
+            s.final.append(judge)
+        s.run()
+        return self.take(s, name)
+
+    def rounds(self, n):
+        """Play until player 1 has completed a row.  Returns the model and
+        the keys, or None."""
+        m, seen = BlockModel(n), {}
+        # the right player's keys: letters and cursor keys
+        other = ["lk", "<<<^_", "llllk", "ijk", "<<<<<_", "ii>>>k", "_", "jjk"]
+        bursts, rounds = [], 0
+        if not self.play(n, m, seen, "blocks%d-round0" % n, bursts, False):
+            return None
+        while True:
+            m.shown(seen["now"], seen["next"])
+            for _ in range(2):                      # the falling piece, then the next one
+                for p in range(n):
+                    if p == 1:
+                        keys = other[len(bursts) // 2 % len(other)]
+                    else:                           # (one player: with each of the three sets of keys)
+                        keys = m.plan(0, len(bursts) % 3 if n == 1 else 0)[1]
+                    for ch in keys:
+                        m.key(ch)
+                    bursts.append(keys)
+            rounds += 1
+            last = m.rows[0] >= 1 or rounds == 10
+            if max(m.height(0), m.height(1)) > 11 or (last and m.rows[0] < 1):
+                self.failures.append("%d players: the test found no way to complete a row in %d pieces: %s"
+                                     % (n, len(bursts), " ".join(bursts)))
+                return None
+            if not self.play(n, m, seen, "blocks%d-round%d" % (n, rounds), bursts, last):
+                return None
+            if last:
+                return m, bursts, rounds
+
+    def run(self, extra_args=()):
+        b = self.b
+        for t in (self.kit, self.pre, self.typing):
+            t.run()
+            if not self.take(t, "typing " + t.name):
+                return self
+        blink = b.syms["vid_blink"]
+
+        # --- the first screen; Esc leaves; the speed ---------------------------
+        s = Session(b, "blocks-start", load=self.flash, to=b.syms["VTOP"])
+        s.keys("blocks\\r")
+        s.now += 900
+        s.look("BLOCKS", blocks_help(b))
+        pic = s.picture("the first screen")
+        s.keys("\\e")
+        s.now += 200
+        s.look("Esc on the first screen",
+               lambda v, rows: None if ["1", "OR", "2", "PLAYERS?", "ok"] in [r.split() for r in rows]
+               and v["mem"][1][blink - v["mem"][0]] == 16 else "BLOCKS did not end, or the cursor is off")
+        s.page()
+        s.t("1 n ! 0 p ! g 16 0 fill spd .", " 1 ok")
+        s.t("7 g 5 + c! spd . 8 g 5 + c! spd .", " 1 2 ok")
+        s.t("2 n ! 30 g 5 + c! 34 g 13 + c! spd . 200 g 5 + c! spd .", " 9 9 ok")
+        s.keys("blocks\\r")
+        s.now += 900
+        s.keys("2")
+        s.now += 300
+        s.look("the wells for two", blocks_frame(b, 2))
+        s.picture("the wells for two", moving=True)
+        s.keys("\\e")
+        s.now += 200
+        s.keys("blocks\\r")
+        s.now += 900
+        s.keys("1")
+        s.now += 300
+        s.look("the well for one", blocks_frame(b, 1))
+        s.keys("\\e")
+        s.now += 200
+        s.run()
+        if not self.take(s, "start"):
+            return self
+        if b.default and os.path.exists(pic):
+            os.makedirs(b.manual, exist_ok=True)
+            shutil.copyfile(pic, os.path.join(b.manual, "blocks-help.png"))
+
+        # --- rounds: one player, then two --------------------------------------
+        one = self.rounds(1)
+        two = one and self.rounds(2)
+        if not two:
+            return self
+
+        # --- only drops, until a well is full -----------------------------------
+        lost = {}
+        for n in (1, 2):
+            e = self.game("blocks%d-end" % n, n)
+            for k in range(16):
+                e.keys("sk"[:n])
+                e.now += 240
+            e.now += 300
+
+            def over(v, rows, n=n):
+                f = self.data(v)
+                dead = [f[7], f[15]][:n]
+                if sorted(dead) != [0, 1][2 - n:]:
+                    return "after 16 drops each, the 'well is full' bytes are %s" % dead
+                p = dead.index(1)
+                if n == 2 and "%d WINS" % (2 - p) not in rows[15]:
+                    return "well %d is full, but row 15 is %r" % (p + 1, rows[15])
+                if n == 1 and rows[15][13:].rstrip() != "THE END":
+                    return "the well is full, but row 15 is %r" % rows[15]
+                if not any(y <= 3 for x, y in self.well(rows, p, 189)):
+                    return "well %d is said to be full, but nothing is near its top" % (p + 1)
+                if "ok" not in rows[16]:
+                    return "the game did not end"
+                if v["mem"][1][blink - v["mem"][0]] != 16:
+                    return "cursor not switched on again"
+                lost[n] = p + 1
+            e.look("16 drops each", over)
+            e.run()
+            if not self.take(e, "last run, %d players" % n):
+                return self
+        t = self.typing
+        self.info.append("gamekit.fth: " + self.kit.summary(b.syms["DPP"]))
+        self.info.append("blocks.fth: " + t.summary(self.pre.data))
+        self.info.append("  with gamekit.fth and paddle.fth saved before it: %d bytes of flash and %d of "
+                         "data space taken, %d and %d free"
+                         % (t.result_fcp - b.syms["CTOP"], t.data - b.syms["DPP"],
+                            0x4000 - 8 - t.result_fcp, b.syms["VTOP"] - 36 - t.data))
+        for n, (m, bursts, rounds) in ((1, one), (2, two)):
+            self.info.append("  %d player%s: %d pieces placed by keys in %d rounds (%s), %s completed, "
+                             "screen as in the model%s; then drops until %s was full"
+                             % (n, "s" if n > 1 else "", len(bursts), rounds, " ".join(bursts),
+                                "%d + %d rows" % tuple(m.rows) if n > 1 else "%d row(s)" % m.rows[0],
+                                "" if n > 1 else "; Space halted the game; the next game showed the best",
+                                "well %d" % lost[n] if n > 1 else "the well"))
+        return self
+
+
+def sc_blocks(b, nostall=False):
+    return Blocks(b) if b.cols == 31 else []
+
+
+# The trail duel (examples/trails.fth).  Nothing in it is left to chance:
+# heads that are not steered meet in the middle (a draw); a left head that
+# turns up runs into the wall long before the right one, which goes
+# straight on, can reach anything.
+def trails_field(b, score):
+    """Check: the screen of TRAILS at the start of a round."""
+    def fn(v, rows):
+        wall = chr(143)
+        if rows[1] != wall * 31 or rows[17] != wall * 31:
+            return "no wall along rows 1 and 17"
+        if any(rows[y][0] != wall or rows[y][30] != wall for y in range(2, 17)):
+            return "no wall along columns 0 and 30"
+        inside = dict(((x, y), ord(rows[y][x])) for y in range(2, 17) for x in range(1, 30) if rows[y][x] != " ")
+        if inside != {(5, 9): 166, (25, 9): 167}:
+            return "inside the wall: %s, expected only the heads at (5, 9) and (25, 9)" % inside
+        if rows[0].split() != score:
+            return "score line %r, expected %s" % (rows[0], " ".join(score))
+        if v["mem"][1][b.syms["vid_blink"] - v["mem"][0]] != 0:
+            return "cursor not hidden"
+    return fn
+
+
+def sc_trails(b, nostall=False):
+    """examples/trails.fth, typed in behind gamekit.fth and played by two."""
+    if b.cols != 31:
+        return []                                   # the games are laid out for 31 columns
+    g = Game(b, "trails", "trails.fth")
+    s = g.play
+    blink = b.syms["vid_blink"]
+    s.key_ms = 150
+    seen = {}
+
+    def trail(rows, code):
+        return sorted(cells_with(rows, code))
+
+    def ended(v, rows):
+        if rows[0].split() != ["0", "ok", "0"]:
+            return "row 0 after Esc is %r" % rows[0]
+        if v["mem"][1][blink - v["mem"][0]] != 16:
+            return "cursor not switched on again"
+
+    def draw(v, rows):
+        if trail(rows, 188) != [(x, 9) for x in range(5, 15)] or trail(rows, 189) != [(x, 9) for x in range(16, 26)]:
+            return "trails %s and %s: both should lead straight to the middle" % (trail(rows, 188), trail(rows, 189))
+        if trail(rows, 170) != [(15, 9)] or trail(rows, 166) + trail(rows, 167):
+            return "no cross where the heads met, or a head left"
+        if rows[0].split() != ["0", "0"]:
+            return "score line %r after a draw" % rows[0]
+
+    def steered(v, rows):
+        left, right = trail(rows, 188), trail(rows, 189)
+        up = [(x, y) for x, y in left if y < 9]
+        if not up or len(set(x for x, y in up)) != 1 or trail(rows, 166) != [(up[0][0], min(y for x, y in up) - 1)]:
+            return "the left head should be on its way up after W: trail %s, head %s" % (left, trail(rows, 166))
+        if any(x > 25 for x, y in right) or trail(rows, 170):
+            return "the right head went back after L, or something crashed: %s" % right
+        seen["down"] = [c for c in right + trail(rows, 167) if c[1] > 9]
+
+    def crashed(v, rows):
+        cross = trail(rows, 170)
+        if len(cross) != 1 or cross[0][1] != 1 or not 5 <= cross[0][0] <= 9:
+            return "crosses at %s, expected one in the wall above the left player's trail" % cross
+        if rows[0].split() != ["0", "1"]:
+            return "score line %r, expected a point for the right player" % rows[0]
+        head = trail(rows, 167)
+        down = [c for c in trail(rows, 189) + head if c[1] > 9]
+        if len(head) != 1 or len(down) < 2 or len(set(x for x, y in down)) != 1:
+            return "the right head should be on its way down after cursor down: trail %s, head %s" % (
+                trail(rows, 189), head)
+
+    def won(v, rows):
+        if rows[0].split() != ["0", "2", "WINS", "ok", "5"]:
+            return "row 0 at the end of the match is %r" % rows[0]
+        if v["mem"][1][blink - v["mem"][0]] != 16:
+            return "cursor not switched on again"
+
+    # --- Esc during the first round ---------------------------------------
+    s.keys("trails\\r")
+    s.now += 300
+    s.look("TRAILS", trails_field(b, ["0", "0"]))
+    s.picture("the field before the first step")
+    s.keys("\\e")
+    s.now += 900                                    # (Esc is seen when the time to get ready is over)
+    s.look("Esc", ended)
+    # --- a match: a draw, then five rounds that the left player loses ------
+    s.keys("trails\\r")
+    r = s.now                                       # the round begins (and takes 800 + 1455 + 1200 ms)
+    s.now = r + 800 + 1455 + 600
+    s.look("round 1, nobody steers", draw)
+    r += 3500
+    s.now = r + 300
+    s.look("round 2", trails_field(b, ["0", "0"]))
+    for k in range(4):                              # W: the left head turns up
+        s.keys("w", at=r + 900 + 150 * k)
+    s.keys("l", at=r + 1500)                        # L: straight back, not obeyed
+    s.now = r + 1750
+    s.look("round 2, after W and L", steered)
+    pic = s.picture("the game in play", moving=True)
+    s.arrow("_")                                    # cursor down: the right head turns down
+    s.now = r + 800 + 1650 + 500
+    s.look("round 2, the left head has crashed", crashed)
+    s.now = r + 3500
+    s.keys("w" * 96)                                # rounds 3..6: W all the time
+    s.now += 600
+    s.look("the match", won)
+
+    def judge(res):
+        ts = tones(s.edges)
+        go = [t for t in ts if tone_fault(t, 660, 100, what="") is None]
+        crash = [t for t in ts if tone_fault(t, 110, 400, what="") is None]
+        if len(go) != 7 or len(crash) != 6 or len(ts) != 13:
+            return ("%d tones, %d of 660 Hz, 100 ms (a round begins) and %d of 110 Hz, 400 ms (a crash); "
+                    "expected 7 and 6" % (len(ts), len(go), len(crash)))
+        if b.default and os.path.exists(pic):
+            os.makedirs(b.manual, exist_ok=True)
+            shutil.copyfile(pic, os.path.join(b.manual, "trails.png"))
+        g.info.append("trails.fth: " + g.typing.summary(g.kit.data))
+        g.info.append("  played: Esc; then a match - a draw in the middle, a round with W, L (not obeyed) and "
+                      "cursor down, four more that the left head ends in the wall: 0 : 5, 2 WINS; "
+                      "%d frames checked" % len(s.picres))
+    s.final.append(judge)
+    return g
+
+
+def colon_words(name):
+    """The names of the colon words of a source file in ../examples."""
+    return [l.split()[1] for l in fth_lines(name)[0] if l.startswith(": ")]
+
+
+SEE_ROWS = 3                                        # the most a word of the games may take in SEE
+SEE_LONGER = {}                                     # name: reason - words that are allowed more
+
+
+class Rows(Session):
+    """The four sources of ../examples typed in one after the other (they
+    must fit together), then SEE over every colon word of them: a word is
+    meant to be read on the screen and typed in again, so none may take
+    more than SEE_ROWS rows of the 31 columns."""
+    FILES = ["gamekit.fth", "paddle.fth", "blocks.fth", "trails.fth"]
+
+    def __init__(self, build):
+        Session.__init__(self, build, "rows")
+        b = build
+        self.typed, load = [], None
+        for name in self.FILES:
+            run = "rows-" + name.split(".")[0]
+            self.typed.append(Typed(b, run, name, load=load))
+            load = os.path.join(b.out, run + ".flash")
+        self.flash = load
+
+    def take(self, x, what):
+        self.failures += ["(%s) %s" % (what, f) for f in x.failures]
+        self.checks += x.checks
+        self.now += x.now
+        self.result = x.result
+        return not x.failures
+
+    def run(self, extra_args=()):
+        b = self.b
+        dp, fcp, sizes = b.syms["DPP"], b.syms["CTOP"], []
+        for name, t in zip(self.FILES, self.typed):
+            t.run()
+            if not self.take(t, "typing " + name):
+                return self
+            sizes.append("%s %d + %d" % (name.split(".")[0], t.result_fcp - fcp, t.data - dp))
+            dp, fcp = t.data, t.result_fcp
+        words = [(name, w) for name in self.FILES for w in colon_words(name)]
+        if len(set(w for name, w in words)) != len(words):
+            self.failures.append("a name is used twice in the four files")
+            return self
+        seen = {}
+
+        def listed(name, w):
+            def fn(v, rows):
+                text = [r.rstrip() for r in rows]
+                first = [k for k, r in enumerate(text) if r]
+                if not first or not (text[first[0]] + " ").startswith(": %s " % w):
+                    return "SEE %s does not begin with the name" % w
+                last = [k for k, r in enumerate(text) if ";" in r]      # (no string of the games has a ;)
+                if not last or not squeeze("".join(text)).endswith(";ok"):
+                    return "SEE %s does not end with ; and ok" % w
+                n = last[-1] - first[0] + 1
+                seen[w] = n
+                if n > SEE_ROWS and w not in SEE_LONGER:
+                    return "SEE %s takes %d rows, more than %d" % (w, n, SEE_ROWS)
+            return fn
+        for k in range(0, len(words), 30):
+            s = Session(b, "rows-see%d" % (k // 30), load=self.flash)
+            for name, w in words[k:k + 30]:
+                s.t("page see " + w.lower(), None, extra=250, check=listed(name, w))
+            s.run()
+            if not self.take(s, "SEE"):
+                return self
+        for name in self.FILES:
+            ws = colon_words(name)
+            top = max(seen[w] for w in ws)
+            self.info.append("%s: %d colon words; in SEE %d of them take 1 row, %d 2, %d 3%s; the longest: %s"
+                             % (name, len(ws), sum(seen[w] == 1 for w in ws), sum(seen[w] == 2 for w in ws),
+                                sum(seen[w] == 3 for w in ws),
+                                "" if top <= 3 else ", %d more" % sum(seen[w] > 3 for w in ws),
+                                ", ".join("%s %d" % (w, seen[w]) for w in ws if seen[w] == top)))
+        self.info.append("all four saved together, bytes of flash + variable space: %s; in all %d + %d, "
+                         "%d and %d free" % (", ".join(sizes), fcp - b.syms["CTOP"], dp - b.syms["DPP"],
+                                             0x4000 - 8 - fcp, b.syms["VTOP"] - b.syms["PAD_GAP"] - dp))
+        return self
+
+
+def sc_rows(b, nostall=False):
+    return Rows(b) if b.cols == 31 else []
+
+
+def sc_arrows(b, nostall=False):
+    """The cursor keys: their key codes, and what EMIT and the input line
+    make of them."""
+    s = Session(b, "arrows")
+    s.t(": k4 4 0 do key . loop ;")
+    s.keys("k4\\r")
+    s.now += 80
+    s.press("^<_>")
+    s.now += 150
+    s.look("KEY with the four cursor keys", lambda v, rows: None if squeeze("".join(rows)).endswith(
+        "k4201202203204ok") else "the key codes should be 201 202 203 204 (up, left, down, right)")
+    s.t(": q begin ?key until . ;")
+    s.keys("q\\r")
+    s.now += 80
+    s.press(">")
+    s.now += 100
+    s.look("?KEY with cursor right", lambda v, rows: None if squeeze("".join(rows)).endswith("q204ok")
+           else "?KEY should have given 204")
+    s.t("201 $7f and emit 204 $5f and emit", "IL ok")
+    s.t("'x' emit 201 emit 204 emit 'y' emit", "xy ok")                 # EMIT shows nothing for them
+    s.keys("12")                                    # the input line takes neither them nor Tab
+    s.press("^<_>")
+    s.keys("\\t3 .\\r")
+    s.now += 200
+    s.look("cursor keys and Tab in a line", lambda v, rows: None if squeeze("".join(rows)).endswith(
+        "emitxyok123.123ok") else "the line should read 123 . and give 123")
+    return s
+
+
 SCENARIOS = [
     # name, function, run with both flash models, part of --quick
     ("basic", sc_basic, False, True),
@@ -1091,6 +2732,19 @@ SCENARIOS = [
     ("cut", sc_cut, True, True),
     ("words", sc_words, False, False),
     ("see", sc_see, False, True),
+    ("scratch", sc_scratch, False, True),
+    ("names", sc_names, False, True),
+    ("byaddr", sc_byaddr, False, True),
+    ("kit", sc_kit, False, True),
+    ("code", sc_code, False, True),
+    ("recurse", sc_recurse, False, True),
+    ("gfx", sc_gfx, False, True),
+    ("beep", sc_beep, False, True),
+    ("arrows", sc_arrows, False, True),
+    ("paddle", sc_paddle, False, False),
+    ("blocks", sc_blocks, False, False),
+    ("trails", sc_trails, False, False),
+    ("rows", sc_rows, False, False),
     ("bench", sc_bench, False, False),
 ]
 
@@ -1154,6 +2808,8 @@ def main():
                 print("      ... and %d more (see %s/%s.log)" % (len(s.failures) - 6, b.out, s.name))
         else:
             print("PASS  %-16s %s" % (s.name, note))
+            for line in s.info:
+                print("      " + line)
         if s.name == "bench" and not s.failures:
             o = s.out
             st = stock.result() if stock else None

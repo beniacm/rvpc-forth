@@ -26,9 +26,9 @@
 #           displaced or wrong.  (Lines that show old and new text side
 #           by side, or the cursor where it was a frame ago, are counted
 #           and reported: the text changed while the line was drawn.)
-#   edit    keyboard decoding (Shift, Ctrl, Caps Lock, extended keys),
-#           backspace, Enter, Ctrl-L, wrap and scrolling, against a model
-#           of the terminal.
+#   edit    keyboard decoding (Shift, Ctrl, Caps Lock, the cursor keys,
+#           other extended keys), backspace, Enter, Ctrl-L, wrap and
+#           scrolling, against a model of the terminal.
 #   f1      video_off / video_on: black picture with sync, the foreground
 #           count goes up, keys typed meanwhile arrive (by the keyboard
 #           clock interrupt, which is only used then), the picture comes
@@ -102,17 +102,19 @@ def read_png(path):
 
 
 class Build:
-    def __init__(self, bdir, emu, nm, verbose):
+    def __init__(self, bdir, emu, nm, verbose, name="term", out="sim"):
+        """name, out: the Forth's tests (../forth/tools/forthtest.py) use the
+        picture checks of this class on their own build."""
         self.dir = bdir
         self.emu = emu
         self.verbose = verbose
-        self.elf = os.path.join(bdir, "term.elf")
-        self.out = os.path.join(bdir, "sim")
+        self.elf = os.path.join(bdir, name + ".elf")
+        self.out = os.path.join(bdir, out)
         os.makedirs(self.out, exist_ok=True)
         s = self.syms = read_symbols(self.elf, nm)
-        with open(os.path.join(bdir, "term.bin"), "rb") as f:
+        with open(os.path.join(bdir, name + ".bin"), "rb") as f:
             image = f.read()
-        self.font = image[s["font"]:s["font_end"]]
+        self.font = image[s["font"]:s["font_end"]]      # codes 0x20.. (with gfx.inc: ..0xBF)
         self.cols, self.rows = s["VID_COLS"], s["VID_ROWS"]
         self.period, self.lines = s["VID_H_PERIOD"], s["VID_V_LINES"]
         self.vtop = s["VID_VTOP"]
@@ -230,7 +232,7 @@ class Build:
         row[:self.syms["VID_H_SYNC"]] = bytes([SYNC]) * self.syms["VID_H_SYNC"]
         for col, ch in enumerate(text_row):
             code = ord(ch)
-            bits = self.font[(code - 0x20) * 8 + grow] if 0x20 <= code < 0x80 else 0
+            bits = self.font[(code - 0x20) * 8 + grow] if 0x20 <= code < 0x20 + len(self.font) // 8 else 0
             if col == cursor_col or cursor_col == "all":
                 bits ^= 0xFF
             cx = x0 + self.cell_x(col, gap)
@@ -365,8 +367,8 @@ def ps2_arg(events, start_ms, step_ms):
 class TermModel:
     """What term_emit does (term.S) and how the demo feeds it (demo.S)."""
 
-    def __init__(self, cols, rows):
-        self.cols, self.rows = cols, rows
+    def __init__(self, cols, rows, gfx=True):
+        self.cols, self.rows, self.gfx = cols, rows, gfx
         self.cls()
 
     def cls(self):
@@ -380,8 +382,10 @@ class TermModel:
             self.s = self.s[1:] + [[" "] * self.cols]
 
     def emit(self, ch):
-        ch &= 0x7F
-        if ch >= 0x20:
+        ch &= 0xFF if self.gfx else 0x7F
+        if ch >= 0xC0:
+            pass
+        elif ch >= 0x20:
             self.s[self.r][self.c] = chr(ch)
             self.c += 1
             if self.c == self.cols:
@@ -437,7 +441,7 @@ def scenario_idle(b):
     b.meter = int(m.group(1)) if m else 0
     b.check(b.meter > 0, "no load meter value at the end of the top line: %r" % rows[0])
     nums = re.findall(r"\d+", rows[1] + rows[2])
-    b.check(nums == [str(s["font"]), "768", str(s["DRV_RAM_SIZE"]), str(s["image_end"])],
+    b.check(nums == [str(s["font"]), str(s["font_end"] - s["font"]), str(s["DRV_RAM_SIZE"]), str(s["image_end"])],
             "sizes in the banner: %s" % nums)
     try:
         lit = b.check_content(png, b.dumps(text)[-1], "idle frame")
@@ -522,7 +526,10 @@ def scenario_edit(b):
     key(CAPS, None); key(0x1C, ord("A")); key(0x16, ord("1"))
     add([SH]); key(0x1C, ord("a")); add([0xF0, SH])         # Caps + Shift
     key(CAPS, None); key(0x1C, ord("a"))
-    add([0xE0, 0x75]); add([0xE0, 0xF0, 0x75])              # cursor up: ignored
+    for code, ch in ((0x75, "^"), (0x6B, "<"), (0x72, "v"), (0x74, ">")):  # cursor keys: the demo
+        add([0xE0, code], ord(ch)); add([0xE0, 0xF0, code])                 # shows them as ^ < v >
+    for code in (0x70, 0x71, 0x6C, 0x69, 0x7D, 0x7A, 0x4A, 0x5A, 0x11):    # Ins Del Home End PgUp
+        add([0xE0, code]); add([0xE0, 0xF0, code])                          # PgDn keypad / Enter, AltGr: ignored
     add([0xE0, 0x12]); add([0xE0, 0x7C]); add([0xE0, 0xF0, 0x7C]); add([0xE0, 0xF0, 0x12])  # PrtSc
     key(0x4E, ord("-"))                                     # not shifted by the fake Shift
     key(0x69, ord("1")); key(0x0D, 9); key(0x76, 27)        # keypad 1, Tab, Esc
@@ -551,7 +558,7 @@ def scenario_edit(b):
         end += 160
     png = b.path("edit.png")
     text = b.run("edit", end, ["--ps2", arg, "--png", png, "--stats"] + b.dump_args())
-    model = TermModel(b.cols, b.rows)
+    model = TermModel(b.cols, b.rows, gfx=len(b.font) > 768)
     for k in keys:
         model.key(k)
     rows, crow, ccol = b.screen_of(b.dumps(text)[-1])

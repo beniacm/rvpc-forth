@@ -37,7 +37,11 @@ vectors:
     .4byte unhandled            /*  2  NMI                               */
     .4byte unhandled            /*  3  exception (HardFault)             */
     .fill  8, 4, 0              /*  4..11  reserved                      */
+#if SND_BEEP
+    .4byte snd_isr              /* 12  SysTick     buzzer edges          */
+#else
     .4byte unhandled            /* 12  SysTick                           */
+#endif
     .4byte 0                    /* 13                                    */
     .4byte unhandled            /* 14  software interrupt                */
     .4byte 0                    /* 15                                    */
@@ -116,8 +120,9 @@ clock_init:
  *
  * in: -   out: -   clobbers: a0, a1, a2, a3, a4, a5, t1
  * Call once, at 48 MHz, with interrupts globally disabled (mstatus.MIE =
- * 0) and with mtvec and INTSYSCR (= 3) set up as in "reset" above.  The three vectors must point to kbd_isr, vid_frame_isr
- * and vid_line_isr.  Leaves PD1 (PS/2 clock, also the SWIO programming
+ * 0) and with mtvec and INTSYSCR (= 3) set up as in "reset" above.  The
+ * vectors must point to kbd_isr, vid_frame_isr, vid_line_isr and (with
+ * SND_BEEP) snd_isr.  Leaves PD1 (PS/2 clock, also the SWIO programming
  * pin) in its reset state: floating input, debug interface enabled.
  * ---------------------------------------------------------------------- */
 drv_init:
@@ -216,11 +221,19 @@ drv_init:
 
     /* --- interrupt controller ------------------------------------------ */
     lui   a5, %hi(PFIC_BASE)
+    .if KBD_IRQ_PRIO != 0               /* (0 is there from reset)               */
     li    a4, KBD_IRQ_PRIO
     sb    a4, (PFIC_IPRIOR + IRQ_EXTI7_0)(a5)
+    .endif
     li    a4, VID_IRQ_PRIO
     sb    a4, (PFIC_IPRIOR + IRQ_TIM1UP)(a5)
     sb    a4, (PFIC_IPRIOR + IRQ_TIM2)(a5)
+#if SND_BEEP
+    li    a4, SND_IRQ_PRIO
+    sb    a4, (PFIC_IPRIOR + IRQ_SYSTICK)(a5)
+    lui   a4, %hi(1 << IRQ_SYSTICK)
+    sw    a4, PFIC_IENR1(a5)            /* (it asks only while a tone is on)     */
+#endif
     li    a4, (1 << (IRQ_TIM1UP - 32)) | (1 << (IRQ_TIM2 - 32))
     sw    a4, PFIC_IENR2(a5)            /* (the keyboard interrupt: video_off)   */
     jr    t1

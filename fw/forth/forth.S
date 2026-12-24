@@ -82,6 +82,51 @@
 #     never do: tokens are kernel addresses).  WORDS and SEE share the
 #     paging; Esc in a listing now returns to the interpreter the way
 #     an error does.
+#   - Graphics characters: EMIT shows the codes 128..191 as the 64 shapes
+#     of ../term/gfx.inc (blocks, lines, shades, ...); 192..255 are
+#     ignored.  TYPE, ." and the keyboard stay ASCII.
+#   - New: BEEP ( hz ms -- ), a tone on the buzzer that plays while the
+#     program goes on (../term/snd.S: an interrupt of the SysTick compare
+#     register; the counter itself runs on untouched, MS reads it).
+#   - MS counts each millisecond from the end of the one before, not from
+#     the moment its loop noticed that end.  (With the screen on that is up
+#     to a scan line later, every time: MS ran about 2 % slow.)
+#   - The flash writes of SAVE and APP! stop the CPU for 3 ms each, and
+#     PS/2 bits are lost meanwhile.  The keyboard driver is now made to
+#     start afresh after them (VREST); before, half a key release could
+#     stay behind and swallow the next key press.  Keys typed while SAVE
+#     writes are lost, as they were.
+#   - New words for games: SCR ( x y -- a ), the address of a screen cell;
+#     CURSOR ( f -- ), the cursor shown or hidden; RND ( n -- u ), a random
+#     number below n (xorshift; its cell of state is the last one of the
+#     user area, and the SysTick counter is mixed into it at every call,
+#     so nobody has to seed it).
+#   - New: CODE name ... END-CODE, a word in machine code.  There is no
+#     assembler: the opcodes are laid down with H, and , .  END-CODE adds
+#     the jump to NEXT.  SAVE moves such a word as it is, so the code must
+#     not depend on where it stands.
+#   - New: RECURSE.
+#   - New: a number with the prefix "&" (AMP_CHAR), as in &$1234, stands
+#     for the word at that address: typed in, it is executed; in a
+#     definition it is compiled as a token.  NUMBER? skips the prefix,
+#     $INTERPRET and $COMPILE ask "&?".  Nothing checks the address.  The
+#     compiler's a, got its standard name: COMPILE, ( xt -- ).
+#   - Nine inner words lost their names (@EXECUTE HALIGNED 'BOOT DIGIT
+#     EXTRACT DIGIT? NUMBER? TOKEN NAME>), as many others had before.  They
+#     are all still there: the build lists the addresses of the words whose
+#     head is a comment (tools/helpers.py, build/<...>/helpers.txt), for
+#     use with the prefix "&".  All names of ANS Forth words are kept.
+#   - SEE lists the words that the user has defined, not those of the
+#     kernel ("kernel" is all it says of them).  A word without a name, or
+#     with a name that now means another word, is shown as &$address, a
+#     call of the word itself as RECURSE.  The steps through the dictionary
+#     (>NAME, the size of a data word) and the choice of what to print next
+#     are machine code now.  Left out: AHEAD and .ID, which nothing used.
+#   - The cursor keys give key codes (../term/kbd.S): up 201, left 202,
+#     down 203, right 204 - the letters I J K L with bit 7 set.  EMIT
+#     shows nothing for them.  ACCEPT no longer makes a blank of a key
+#     that is neither a printable character nor Enter nor Backspace: it
+#     takes no notice of it (Tab, Esc, function and cursor keys).
 #
 #  The full memory map is described in main.S.
 #
@@ -275,7 +320,7 @@
 .equ U_FCP,     UPP + 48    # flash: where the next block header goes
 .equ U_FLAST,   UPP + 52    # flash: name address of the newest saved word
 .equ U_FDP,     UPP + 56    # DP as of the last SAVE
-                            # UPP + 60: free
+.equ U_RND,     UPP + 60    # state of RND
 
 .equ C_COMMA_ACCU_ADDR, U_CACCU
 
@@ -570,6 +615,41 @@ ATXY:
     INEXT
 
 
+    # SCR ( x y -- a )
+    # Address in the screen memory of column x, row y: one byte for each
+    # character, a row after the other.  A program may read and write
+    # there (C@ C!).  Nothing is checked: x and y must be on the screen.
+    Head NOFLAGS, "SCR"
+SCR:
+    lw   aa, 0(stack)       # x
+    addi stack, stack, 4
+    sub  aa, aa, tos        # x - y
+.if VID_COLS == 23
+    slli bb, tos, 3
+    sub  aa, aa, bb         # x - 9 y
+.else
+.if VID_COLS != 31
+    .error "SCR: VID_COLS"
+.endif
+.endif
+    slli tos, tos, 5
+    add  tos, tos, aa       # x + 31 y  (or 23 y)
+    add  tos, tos, rambase
+    addi tos, tos, RAMOFF(vid_screen)
+    INEXT
+
+
+    # CURSOR ( f -- )
+    # Hide the cursor (f = 0) or show it again.
+    Head NOFLAGS, "CURSOR"
+CURSOR:
+    beqz tos, CURSOR1
+    li   tos, VID_BLINK
+CURSOR1:
+    sb   tos, RAMOFF(vid_blink)(rambase)
+    j    DROP
+
+
     # FAST ( -- )
     # Screen off: the monitor stays in sync on a black picture and the
     # program gets all of the CPU instead of a tenth.  Keys still work.
@@ -599,9 +679,19 @@ VOFF:
 
 
     # vrest ( f -- )
-    # Screen on again if f is not zero.
+    # Screen on again if f is not zero.  VOFF and VREST enclose the flash
+    # writes of SAVE and APP!.  The CPU stands still for 3 ms at each of
+    # them and loses PS/2 bits: what the keyboard sent meanwhile is in
+    # pieces.  If the piece that got through is the "release" prefix of
+    # the Enter key, the next key press is taken for a release and
+    # swallowed.  So the keyboard driver is made to start afresh: with
+    # kbd_tail a whole ring behind, kbd_poll sees an overrun, empties the
+    # ring and forgets prefixes and modifiers.
     # Head NOFLAGS, "VREST"
 VREST:
+    lbu  aa, RAMOFF(kbd_tail)(rambase)
+    addi aa, aa, 2*KBD_RING
+    sb   aa, RAMOFF(kbd_tail)(rambase)
     mv   aa, tos
     pops
     bnez aa, SLOW
@@ -701,7 +791,7 @@ EXECU:
 
     # @EXECUTE ( a -- )
     # Execute vector stored in unaligned address a
-    Head NOFLAGS, "@EXECUTE"
+    # Head NOFLAGS, "@EXECUTE"
 ATEXE:
     lhu  aa, 2(tos)   # load upper 16 bits
     slli aa, aa, 16   # shift left 16 positions
@@ -741,6 +831,19 @@ QBRANW:
 QBRAN:    
     mv   aa, tos
     pops
+    beqz aa, BRAN
+    j    SKIP
+
+
+    # &? ( -- )
+    # Behind NUMBER? in $INTERPRET and $COMPILE: branch if the number was
+    # written with the prefix AMP_CHAR ("&$1234": the word at that address,
+    # not the number).  The text is still where TOKEN put it, at HERE.
+.equ AMP_CHAR, '&'
+AMPQ:
+    lw   aa, RAMOFF(U_DP)(rambase)
+    lbu  aa, 1(aa)
+    addi aa, aa, -AMP_CHAR
     beqz aa, BRAN
     j    SKIP
 
@@ -1381,7 +1484,7 @@ ALIGNED:
 
     # haligned ( c-addr -- ha-addr )
     # Align address to the half-cell (16-bit) boundary.
-    Head NOFLAGS, "HALIGNED"
+    # Head NOFLAGS, "HALIGNED"
 HALIGNED:
     addi tos, tos, 0b0001       #  2-aligned
     andi tos, tos, 0xfffffffe
@@ -1494,7 +1597,7 @@ FIL3:
 
 
     # 'BOOT ( -- a )   \ The application startup vector
-    Head NOFLAGS, "'BOOT"
+    # Head NOFLAGS, "'BOOT"
 TBOOT:
     ICONST
     .4byte U_BOOT
@@ -1627,7 +1730,7 @@ TIB:
 
     # DIGIT ( u -- c )
     # Convert digit u to a character.
-    Head NOFLAGS, "DIGIT"
+    # Head NOFLAGS, "DIGIT"
 DIGIT:
     li aa, 10
     bltu tos, aa, DIGIT1
@@ -1639,7 +1742,7 @@ DIGIT1:
 
     # EXTRACT ( n base -- n c )
     # Extract the least significant digit from n.
-    Head NOFLAGS, "EXTRACT"
+    # Head NOFLAGS, "EXTRACT"
 EXTRC:
     INEST
     .byte t(UMOD)
@@ -1752,7 +1855,7 @@ BINARY:
 
     # DIGIT? ( c base -- u t )
     # Convert a character to its numeric value. A flag indicates success.
-    Head NOFLAGS, "DIGIT?"
+    # Head NOFLAGS, "DIGIT?"
 DIGTQ:
     lw aa, 0(stack)
 
@@ -1794,10 +1897,14 @@ DIGTQ_TRUE:
     #
     # NUMBER? ( a -- n T | a F )
     # Convert a number string to integer. Push a flag on tos.
-    Head NOFLAGS, "NUMBER?"
+    # Head NOFLAGS, "NUMBER?"
 NUMBQ:
     INEST
     .byte t(BASE), t(AT), t(TOR), t(DOLIT), l(0), t(OVER), t(COUNT)
+    # a "&" in front of the number is skipped here: see "&?"
+    .byte t(OVER),t(CAT),t(DOLIT),l(AMP_CHAR),t(EQUAL),t(QBRAN),t(NUMQ00)
+    .byte t(SWAP), t(ONEP), t(SWAP), t(ONEM)
+NUMQ00:
     .byte t(OVER),t(CAT),t(DOLIT),l('$'),t(EQUAL),t(QBRAN),t(NUMQ0A)
     .byte t(HEX),t(BRAN),t(NUMQ0Z)
 NUMQ0A:
@@ -2072,7 +2179,7 @@ CHAR:
     # TOKEN ( -- a ; <string> )
     # Parse a word from input stream and copy it to HERE, as a counted
     # string of at most 31 characters, followed by a zero byte.
-    Head NOFLAGS, "TOKEN"
+    # Head NOFLAGS, "TOKEN"
 TOKEN:
     INEST
     .byte t(BLANK),t(PARSE)
@@ -2105,7 +2212,7 @@ WORDD:
 
     # NAME> ( na -- ca )
     # Return a code address given a name address.
-    Head NOFLAGS, "NAME>"
+    # Head NOFLAGS, "NAME>"
 NAMET:
     lbu aa, 0(tos)     # get length of name string
     addi tos, tos, 1
@@ -2231,8 +2338,9 @@ TAP:
     # Accept characters to input buffer. Return with actual count.
     # RVPC: the line ends with Enter only.  When the buffer is full, further
     # characters are not taken (the stock word ended the line by itself
-    # then, and executed it).  As before, other control characters count as
-    # blanks.  kTAP is part of this word now.
+    # then, and executed it).  Other control characters and the key codes
+    # from 0x7F on (function and cursor keys) are not taken either (the
+    # stock word made blanks of them).  kTAP is part of this word now.
     Head NOFLAGS, "ACCEPT"
 ACCEP:
     INEST
@@ -2242,16 +2350,13 @@ ACCP1:
     .byte t(DUP), t(DOLIT), l(CRR), t(XORR), t(QBRAN), t(ACCP4)
     .byte t(DUP), t(DOLIT), l(BKSPP), t(XORR), t(QBRAN), t(ACCP2)
     .byte t(DUP), t(BLANK), t(SUBB), t(DOLIT), l(95), t(ULESS)
-    .byte t(QBRAN), t(ACCP5)
-ACCP6:
+    .byte t(QBRAN), t(ACCP3)
     .byte t(TOR), t(DDUP), t(XORR), t(RFROM), t(SWAP), t(QBRAN), t(ACCP3)
     .byte t(TAP), t(BRAN), t(ACCP1)
 ACCP2:
     .byte t(DROP), t(BKSP), t(BRAN), t(ACCP1)
 ACCP3:
     .byte t(DROP), t(BRAN), t(ACCP1)
-ACCP5:
-    .byte t(DROP), t(BLANK), t(BRAN), t(ACCP6)
 ACCP4:
     .byte t(DROP), t(SWAP), t(DROP), t(OVER), t(SUBB)
     .byte t(EXIT)
@@ -2261,8 +2366,9 @@ ACCP4:
     #     BEGIN  KEY  DUP 13 <> WHILE
     #        DUP 8 = IF  DROP ^H
     #        ELSE
-    #           DUP 32 - 95 U< 0= IF  DROP 32  THEN   # not printable ASCII
-    #           >R 2DUP XOR R> SWAP IF  TAP  ELSE  DROP  THEN
+    #           DUP 32 - 95 U< IF                  # printable ASCII
+    #              >R 2DUP XOR R> SWAP IF  TAP  ELSE  DROP  THEN
+    #           ELSE  DROP  THEN
     #        THEN
     #     REPEAT
     #     DROP SWAP DROP OVER -  ;
@@ -2325,10 +2431,13 @@ INTER:
     .byte t(ABORQ)
     .byte 13
     .ascii " compile only"
+INTE0:
     .byte t(EXECU), t(EXIT)   # execute defined word
 INTE1:
     .byte t(NUMBQ)    # convert a number
-    .byte t(QBRAN), t(INTE2), t(EXIT)
+    .byte t(QBRAN), t(INTE2)
+    .byte t(AMPQ), t(INTE0)   # &number: run the word at that address
+    .byte t(EXIT)
 INTE2:
     .byte t(ERROR)    # error
 
@@ -2617,7 +2726,9 @@ HCOMMA:
     # a, ( a -- )
     # Compile a reference to address a as a 16-bit cell: a token, a branch
     # target or a link.  A RAM address is encoded and marked for SAVE.
-    # Head NOFLAGS, "A,"
+    # Its name is that of the standard word: for an execution token, as '
+    # gives it, the token and the address are the same thing here.
+    Head NOFLAGS, "COMPILE,"
 ACOMMA:
     srli aa, tos, 29
     beqz aa, HCOMMA             # in flash: the address itself
@@ -2824,10 +2935,11 @@ AHEAD1:
 
     # AHEAD ( -- A )
     # Compile a forward branch instruction.
+    # (Left out: it had no name and nothing used it.)
     # Head IMEDD, "AHEAD"
-AHEAD:
-    INEST
-    .byte t(COMPI), t(BRAN), t(BRAN), t(AHEAD1)
+#AHEAD:
+#   INEST
+#   .byte t(COMPI), t(BRAN), t(BRAN), t(AHEAD1)
 
 
     # REPEAT  ( A a -- )
@@ -3093,6 +3205,7 @@ SCOM1:
 SCOM2:
     .byte t(NUMBQ)                             # try to convert to number
     .byte t(QBRAN), t(SCOM3)
+    .byte t(AMPQ), t(SCOM1)                    # &number: compile it as a token
     .byte t(LITER), t(EXIT)                    # compile number as integer
 SCOM3:
     .byte t(ERROR)                             # error
@@ -3113,6 +3226,16 @@ OVERT:
 SEMIS:
     INEST
     .byte t(COMPI), t(EXIT), t(LBRAC), t(OVERT)
+    .byte t(EXIT)
+
+
+    # RECURSE ( -- )
+    # Compile a call of the word that is being defined.  (Its name is
+    # found only when it is complete: ": G G 1+ ;" calls the G before.)
+    Head IMEDD+COMPO, "RECURSE"
+RECUR:
+    INEST
+    .byte t(LAST), t(AT), t(NAMET), t(ACOMMA)
     .byte t(EXIT)
 
 
@@ -3149,6 +3272,31 @@ HEADER:
     INEST
     .byte t(TOKEN), t(SNAME)
     .byte t(DOLIT), l(0x9282), t(HCOMMA)  # opcode of c.jalr x5 (call ICONST)
+    .byte t(EXIT)
+
+
+    # CODE ( -- ; <string> )
+    # Start a word in machine code: the header alone.  The opcodes follow
+    # with H, (16 bits) and , (32 bits), END-CODE ends the word.  They are
+    # kept as they are when SAVE moves the word to flash (H, and , do not
+    # mark anything for relocation), so the code must not depend on where
+    # it stands.  Registers: see the list at the top (x1, x6, x11..x15 are
+    # free; sp must be valid at every instruction).
+    Head NOFLAGS, "CODE"
+CODE:
+    INEST
+    .byte t(TOKEN), t(SNAME)
+    .byte t(EXIT)
+
+
+    # END-CODE ( -- )
+    # End a word in machine code: compile the jump to the inner
+    # interpreter and link the word into the dictionary.
+    Head NOFLAGS, "END-CODE"
+ENDCODE:
+    INEST
+    .byte t(DOLIT), l(0x8182), t(HCOMMA)  # opcode of c.jr x3 (INEXT)
+    .byte t(OVERT)
     .byte t(EXIT)
 
 
@@ -3277,26 +3425,39 @@ DOTS2:
     # Convert code address to a name address.
     # Head NOFLAGS, ">NAME"
 TNAME:
-    INEST
-    .byte t(TOR), t(CNTXT), t(AT)            # vocabulary link
+    lw   xx, RAMOFF(U_CONTEXT)(rambase)
+    jal  dict_cfa
 TNAM1:
-    .byte t(DUP), t(QBRAN), t(TNAM2)
-    .byte t(DUP), t(NAMET), t(RAT), t(XORR)  # compare
-    .byte t(QBRAN), t(TNAM2)
-    .byte t(TWOM)                            # continue with next word
-    .byte t(AAT), t(BRAN), t(TNAM1)
+    beqz xx, TNAM2
+    beq  aa, tos, TNAM2
+    jal  dict_next
+    j    TNAM1
 TNAM2:
-    .byte t(RFROM), t(DROP)
-    .byte t(EXIT)
+    mv   tos, xx
+    INEXT
+
+    # Steps through the dictionary, for >NAME and VSIZE     (return to ra)
+    #   dict_next:  xx = the name before the name xx, 0 if there is none
+    #   dict_cfa:   aa = the code address of the name xx
+dict_next:
+    lh   xx, -2(xx)             # link: 0 at the end, negative for RAM
+    bgez xx, dict_cfa
+    add  xx, xx, rambase
+dict_cfa:
+    lbu  aa, 0(xx)
+    andi aa, aa, 0x3f
+    add  aa, aa, xx
+    addi aa, aa, 2
+    andi aa, aa, -2
+    ret
 
 
-    # .ID ( na -- )
-    #  Display the name at address.
-    # Head NOFLAGS, ".ID"
-DOTID:
+    # ncount ( na -- b u )
+    # The name at a name address, without the lexicon bits.
+    # (.ID was this and TYPE.  It is left out: nothing used it any more.)
+NCOUNT:
     INEST
-    .byte t(COUNT), t(DOLIT), l(0x3F), t(ANDD)   # mask lexicon flag bits
-    .byte t(TYPEE)
+    .byte t(COUNT), t(DOLIT), l(0x3F), t(ANDD)
     .byte t(EXIT)
 
 
@@ -3343,8 +3504,8 @@ WORDS:
     .byte t(CNTXT), t(AT)                     # only in context
     .byte t(NL0)
 WORS1:
-    .byte t(DUP), t(CAT), t(DOLIT), l(0x3f), t(ANDD), t(ROOM)
-    .byte t(SPACE), t(DUP), t(DOTID)          # display a name
+    .byte t(DUP), t(NCOUNT), t(DUP), t(ROOM)
+    .byte t(SPACE), t(TYPEE)                  # display a name
     .byte t(TWOM), t(AAT)                     # the next one
     .byte t(QDUP), t(QBRAN), t(WORS2)
     .byte t(BRAN), t(WORS1)
@@ -3367,11 +3528,10 @@ WORS2:
 #                                HERE) and, as a comment, its first cell
 #    CODE NAME \ 3854            machine code at that address (not to type)
 #    : NAME ICREATE              a word of ICREATE or MARKER (not to type)
+#    kernel                      a word of the kernel: those are not listed
 #
-#  and IMMEDIATE or COMPILE-ONLY if the name has that flag (notes: there
-#  are no such words).  Numbers are in the current BASE.  Lines break
-#  between words; when the screen is full the listing waits for a key (Esc
-#  ends it).
+#  Numbers are in the current BASE.  Lines break between words; when the
+#  screen is full the listing waits for a key (Esc ends it).
 #
 #  In a colon definition numbers come back as numbers, strings as
 #  ." text" $" text" ABORT" text", and the branches as the words that
@@ -3387,16 +3547,18 @@ WORS2:
 #  DO ?DO LOOP +LOOP keep their addresses to themselves.  What was
 #  compiled by these words on this machine comes back word for word.
 #
-#  A "?" behind a word says that typing it would NOT give what is there:
-#    name?   a newer word has the same name, or the word is immediate
-#    1234?   a word without a name (its address): inner words of the kernel
-#  The kernel itself was not compiled by these words: its definitions are
-#  shown as well as that goes (FOR as >R BEGIN, WHILE as IF, a BRANCH
-#  forward as "nnn?", and what follows a word that takes something from
-#  the colon list - COMPILE, the kernel's inline threads - as if it were
-#  code), and one that does not end with EXIT is listed on into what
-#  follows it.  In any definition, what stands behind an EXIT that no
-#  branch jumps over is not shown: SEE takes that EXIT for the end.
+#  A call of the word itself is shown as RECURSE.  A word that has no name,
+#  or whose name now finds a newer word, is shown as &$1234: its address
+#  in hex with the prefix that makes the interpreter take it for that word
+#  (for a word in flash this can be typed in again; a word in RAM moves
+#  when it is saved).
+#
+#  Only what the compiler lays down is understood: the tokens of words,
+#  and the run time words of see_tab with what follows them.  A token put
+#  in by hand ("&", COMPILE, or H,) is shown like any word, also if it is
+#  an immediate word or one that takes something from the colon list; and
+#  a definition ends with the EXIT that no branch jumps over, which ; has
+#  compiled.
 
 
     # ( -- )  the words that SEE knows: kinds 1..21
@@ -3415,13 +3577,14 @@ see_tab_end:
 .equ K_THEN,  24
 .equ K_BEGIN, 25
 .equ K_EXIT,  26
+.equ K_RECUR, 27
 see_kw_tab:
     .byte t(DOTQ), t(STRQ), t(ABRTQ)
     .byte t(IFF), t(IFF), t(WHILE)             # (8 forward has no word)
     .byte t(ELSEE), t(REPEA), t(AFT), t(NEXT)
     .byte t(LOOP), t(PLOOP), t(DO), t(QDO)
     .byte t(FOR), t(SEMIS), t(ICREAT), t(MARKER)
-    .byte t(UNTIL), t(AGAIN), t(THENN), t(BEGIN), t(EXIT)
+    .byte t(UNTIL), t(AGAIN), t(THENN), t(BEGIN), t(EXIT), t(RECUR)
 
     # Take the word at yy apart.                        (returns to t1)
     # out: aa = kind (0: none of see_tab), bb = the number, the address of
@@ -3472,18 +3635,14 @@ see_step:
     # 7..13) to the address in 8(sp), where SEE is.     (returns to ra)
     # out: aa = those in front of it + 256 * those from there on,
     #      xx = the end of the definition: the address of the EXIT that no
-    #      branch jumps over (or of erased flash, or of a kind above 19)
+    #      branch jumps over (or of a kind above 19)
     # clobbers: bb cc yy t1 tos ip (the caller has saved ip)
 see_scan:
-    lw   yy, 12(sp)
+    lw   yy, 8(sp)
     mv   tos, yy                # the farthest forward branch so far
     li   ip, 0
 1:  jal  t1, see_step
-    bnez aa, 2f
-    addi xx, cc, 1              # erased flash?
-    bne  xx, rambase, 1b
-    j    4f
-2:  addi xx, aa, -7
+    addi xx, aa, -7
     bltz xx, 1b
     addi xx, aa, -18
     bgez xx, 3f
@@ -3491,7 +3650,7 @@ see_scan:
     mv   tos, bb
 5:  addi xx, aa, -14
     bgez xx, 1b
-    lw   xx, 8(sp)
+    lw   xx, 4(sp)
     bne  bb, xx, 1b
     addi ip, ip, 1
     bgeu xx, yy, 1b
@@ -3506,27 +3665,25 @@ see_scan:
     mv   aa, ip
     ret
 
-    # see1 ( -- [s] x code | -1 )
-    # One step of the decompiler: what to print next.
-    #   code 0: the word x      code 1: the number x      -1: nothing more
-    #   code 2: the word x of the compiler      code 3: that and the string s
-    # It keeps three cells on the return stack of its caller:
+    # see1 ( -- )
+    # The rest of SEE for a colon definition: finds what to print next,
+    # ( [s] x ), and goes on with one of the four colon lists at see_do,
+    # which print it and come back here.  Behind the end of the definition
+    # it leaves SEE, as EXIT would.  It keeps three cells on the return
+    # stack, above the name address that SEE has there:
     #   0(sp) the THENs and BEGINs still to print here: n + 256 * n; or,
     #         not counted yet, -512, +1 when one THEN and +256 when one
     #         BEGIN is done by the word before
     #   4(sp) where it is in the definition; 0 behind the end
     #   8(sp) where the definition starts
 SEE1:
+    lw   yy, 4(sp)
+    beqz yy, see_end
     pushs
-    addi sp, sp, -4
-    sw   ip, 0(sp)
-    lw   yy, 8(sp)
-    li   aa, -1
-    beqz yy, see_ret
-    lw   tos, 4(sp)
+    lw   tos, 0(sp)
     bgez tos, 2f
     jal  see_scan
-    lw   xx, 4(sp)
+    lw   xx, 0(sp)
     andi tos, xx, 1
     sub  aa, aa, tos            # one THEN is done
     srli tos, aa, 8
@@ -3541,43 +3698,39 @@ SEE1:
     li   aa, K_BEGIN
     addi tos, tos, -255
     bgez tos, see_kw
-    lw   yy, 8(sp)              # nothing: the word here
+    lw   yy, 4(sp)              # nothing: the word here
     jal  t1, see_step
-    sw   yy, 8(sp)
+    sw   yy, 4(sp)
     addi xx, aa, -19
     bnez xx, 3f
     jal  see_scan               # EXIT: is it the end?
-    lw   yy, 8(sp)
+    lw   yy, 4(sp)
     addi yy, yy, -2
     li   aa, K_EXIT
     bne  xx, yy, 3f
     li   aa, 19                 # ";"
-    sw   zero, 8(sp)
+    sw   zero, 4(sp)
 3:  li   tos, -512
     mv   xx, bb                 # (for a number)
     mv   bb, cc
     li   cc, 0
-    beqz aa, see_out            # a word like any other
+    beqz aa, 8f                 # a word like any other
     mv   bb, xx
-    li   cc, 1
+    li   cc, 4
     addi xx, aa, -4
     bltz xx, see_out            # a number
     addi xx, aa, -7
     bgez xx, 4f
     addi stack, stack, -4       # a string
     sw   bb, 0(stack)
-    li   cc, 3
+    li   cc, 14
     j    see_kw1
 4:  addi xx, aa, -9
     bgez xx, 5f
     addi aa, aa, 15
     bltu bb, yy, see_kw         # ?BRANCH, BRANCH back: UNTIL, AGAIN
     addi aa, aa, -15
-    li   xx, 7
-    beq  aa, xx, see_kw         # ?BRANCH forward: IF
-    la   bb, BRAN               # BRANCH forward: no word compiles that
-    li   cc, 0
-    j    see_out
+    j    see_kw                 # ?BRANCH forward: IF
 5:  addi xx, aa, -10
     sltiu xx, xx, 2
     add  tos, tos, xx           # ELSE, REPEAT: they do the THEN that follows
@@ -3589,23 +3742,38 @@ SEE1:
 0:  addi xx, aa, -20
     sltiu xx, xx, 2
     beqz xx, see_kw
-    sw   zero, 8(sp)            # ICREATE, MARKER: that is all
+    sw   zero, 4(sp)            # ICREATE, MARKER: that is all
+    j    see_kw
+8:  lw   t1, 8(sp)              # the word itself: RECURSE
+    addi t1, t1, -2
+    bne  t1, bb, see_out
+    li   aa, K_RECUR
 see_kw:                         # print word number aa
-    li   cc, 2
+    li   cc, 8
 see_kw1:
     la   xx, see_kw_tab - 8
     slli aa, aa, 1
     add  xx, xx, aa
     lhu  bb, 0(xx)
-see_out:                        # tos = for 0(sp), bb = x, cc = code
-    sw   tos, 4(sp)
-    addi stack, stack, -4
-    sw   bb, 0(stack)
-    mv   aa, cc
-see_ret:
-    mv   tos, aa
-    lw   ip, 0(sp)
-    addi sp, sp, 4
+see_out:                        # tos = for 0(sp), bb = x, cc = where to go on
+    sw   tos, 0(sp)
+    mv   tos, bb
+    jal  ip, see_go             # ip = see_do
+see_do:
+    .byte t(PNAME), t(SEE1)                     #  0: a word
+    .byte t(WNUM), t(SEE1)                      #  4: a number
+    .byte t(TNAME), t(WID), t(SEE1)             #  8: a word of the compiler
+    .byte t(TNAME), t(WID)                      # 14: ... and its string
+    .byte t(COUNT), t(TYPEE)
+    .byte t(DOLIT), l('"'), t(EMIT), t(SPACE)
+    .byte t(SEE1)
+    .balign 2
+see_go:
+    add  ip, ip, cc
+    INEXT
+see_end:                        # leave SEE: its three cells, the name, its caller
+    lw   ip, 16(sp)
+    addi sp, sp, 20
     INEXT
 
     # nstr ( n -- b u )
@@ -3618,33 +3786,32 @@ NSTR1:
     .byte t(STR), t(EXIT)
 
     # pname ( ca -- )
-    # Print the name of a word, or its address if it has none, with a "?"
-    # when typing that would not compile this word, and a blank; on the
-    # next line when this one has no room for it.
+    # Print the name of a word and a blank; or "&$" and its address in hex,
+    # when it has no name or typing the name would compile another word; on
+    # the next line when this one has no room for it.
     # wid ( na -- )  wnum ( n -- )   the same for a name, for a number
 PNAME:
     INEST
     .byte t(DUP), t(TOR), t(TNAME), t(QDUP), t(QBRAN), t(PNAM2)
-    .byte t(COUNT), t(DOLIT), l(0x3f), t(ANDD)
-    .byte t(DDUP), t(PACKN), t(NAMEQ)           # look the name up: ( b u ca' na' )
-    .byte t(CAT), t(DOLIT), l(IMEDD), t(ANDD)
-    .byte t(SWAP), t(RFROM), t(XORR), t(ORR)
-PNAM1:                                          # ( b u f )
-    .byte t(TOR), t(DUP), t(ROOM), t(TYPEE)
-    .byte t(RFROM), t(QBRAN), t(PNAM3)
-    .byte t(DOLIT), l('?'), t(EMIT)
-PNAM3:
-    .byte t(SPACE), t(EXIT)
-PNAM2:
-    .byte t(RFROM), t(NSTR), t(TRUE), t(BRAN), t(PNAM1)
+    .byte t(NCOUNT)
+    .byte t(DDUP), t(PACKN), t(NAMEQ), t(DROP)  # look the name up: ( b u ca' )
+    .byte t(RAT), t(XORR), t(QBRAN), t(PNAM0)
+    .byte t(DDROP)
+PNAM2:                                          # no name, or one that a newer
+    .byte t(RFROM), t(BASE), t(AT), t(TOR), t(HEX)      # word has: &$address
+    .byte t(BDIGS), t(DIGS), t(DOLIT), l('$'), t(HOLD)
+    .byte t(DOLIT), l(AMP_CHAR), t(HOLD), t(EDIGS)
+    .byte t(RFROM), t(BASE), t(STORE), t(BRAN), t(PNAM1)
+PNAM0:
+    .byte t(RFROM), t(DROP)
+PNAM1:                                          # ( b u )
+    .byte t(DUP), t(ROOM), t(TYPEE), t(SPACE), t(EXIT)
 WID:
     INEST
-    .byte t(COUNT), t(DOLIT), l(0x3f), t(ANDD)
-WID1:
-    .byte t(DOLIT), l(0), t(BRAN), t(PNAM1)
+    .byte t(NCOUNT), t(BRAN), t(PNAM1)
 WNUM:
     INEST
-    .byte t(NSTR), t(BRAN), t(WID1)
+    .byte t(NSTR), t(BRAN), t(PNAM1)
 
     # vsize ( a -- n )
     # The size of the data word at a in the variable space: the distance
@@ -3652,12 +3819,8 @@ WNUM:
 VSIZE:
     lw   yy, RAMOFF(U_DP)(rambase)
     lw   xx, RAMOFF(U_CONTEXT)(rambase)
+    jal  dict_cfa
 1:  beqz xx, 4f
-    lbu  aa, 0(xx)
-    andi aa, aa, 0x3f
-    add  aa, aa, xx
-    addi aa, aa, 2
-    andi aa, aa, -2             # code address
     lhu  bb, 0(aa)
     li   cc, 0x9282             # c.jalr x5: a constant or a data word
     bne  bb, cc, 3f
@@ -3668,9 +3831,7 @@ VSIZE:
     bgeu tos, bb, 3f
     bgeu bb, yy, 3f
     mv   yy, bb
-3:  lh   xx, -2(xx)             # link: 0 at the end, negative for RAM
-    bgez xx, 1b
-    add  xx, xx, rambase
+3:  jal  dict_next
     j    1b
 4:  sub  tos, yy, tos
     INEXT
@@ -3681,12 +3842,18 @@ VSIZE:
 SEE:
     INEST
     .byte t(TICK), t(NL0)
+    .byte t(DUP), t(DOLIT), t(KEND), t(ULESS), t(QBRAN), t(SEE0)
+    .byte t(DROP), t(DOTQP)                     # a word of the kernel
+    .byte 6
+    .ascii "kernel"
+    .byte 0
+    .byte t(EXIT)
+SEE0:
     .byte t(DUP), t(TNAME), t(TOR)              # R: its name
-    .byte t(DUP), t(HAT), t(DOLITU), l(0x9202), t(XORR), t(QBRAN), t(SEE4)
-    .byte t(DUP), t(HAT), t(DOLITU), l(0x9282), t(XORR), t(QBRAN), t(SEE2)
-    .byte t(DOTQP)                              # machine code
-    .byte 5
-    .ascii "CODE "
+    .byte t(DUP), t(HAT), t(DOLITU), l(0x9202), t(SUBB)
+    .byte t(QDUP), t(QBRAN), t(SEE4)            # c.jalr x4
+    .byte t(DOLIT), l(0x9282 - 0x9202), t(XORR), t(QBRAN), t(SEE2)
+    .byte t(DOLIT), t(CODE), t(PNAME)           # machine code
     .byte t(RAT), t(WID)
     .byte t(BRAN), t(SEE3)
 SEE2:                                           # c.jalr x5 and a value
@@ -3701,45 +3868,15 @@ SEE3:
     .ascii "\\ "
     .byte 0
     .byte t(WNUM)
-    .byte t(BRAN), t(SEE9)
+    .byte t(RFROM), t(DROP)
+    .byte t(EXIT)
 SEE5:
-    .byte t(WNUM), t(DOLIT), t(CONST), t(PNAME), t(RAT), t(WID)
-    .byte t(BRAN), t(SEE9)
-SEE4:                                           # c.jalr x4 and a colon list
+    .byte t(WNUM), t(DOLIT), t(CONST), t(PNAME), t(RFROM), t(WID)
+    .byte t(EXIT)
+SEE4:                                           # a colon list
     .byte t(DOLIT), t(COLON), t(PNAME), t(RAT), t(WID)
     .byte t(TWOP), t(DUP), t(TOR), t(TOR), t(DOLIT), l(-512), t(TOR)
-SEE6:
-    .byte t(SEE1)
-    .byte t(DUP), t(ZLESS), t(INVER), t(QBRAN), t(SEE8)
-    .byte t(QDUP), t(QBRAN), t(SEE7)
-    .byte t(ONEM), t(QDUP), t(QBRAN), t(SEE7A)
-    .byte t(TOR), t(TNAME), t(WID)              # a word of the compiler ...
-    .byte t(RFROM), t(ONEM), t(QBRAN), t(SEE6)
-    .byte t(COUNT), t(TYPEE)                    # ... and its string
-    .byte t(DOLIT), l('"'), t(EMIT), t(SPACE)
-    .byte t(BRAN), t(SEE6)
-SEE7:
-    .byte t(PNAME)                              # a word
-    .byte t(BRAN), t(SEE6)
-SEE7A:
-    .byte t(WNUM)                               # a number
-    .byte t(BRAN), t(SEE6)
-SEE8:
-    .byte t(RFROM), t(RFROM), t(RFROM), t(DDROP), t(DDROP)
-SEE9:
-    .byte t(RFROM), t(CAT)                      # the flags of the name
-    .byte t(DUP), t(DOLIT), l(IMEDD), t(ANDD), t(QBRAN), t(SEE10)
-    .byte t(DOTQP)
-    .byte 10
-    .ascii "IMMEDIATE "
-    .byte 0
-SEE10:
-    .byte t(DOLIT), l(COMPO), t(ANDD), t(QBRAN), t(SEE11)
-    .byte t(DOTQP)
-    .byte 13
-    .ascii "COMPILE-ONLY "
-SEE11:
-    .byte t(EXIT)
+    .byte t(SEE1)                               # (does not come back)
 
 
 ###
@@ -4019,10 +4156,12 @@ DOMARK3:
 MILLIS:
     li   xx, STK_BASEADDR
     beqz tos, MILLIS3
-MILLIS1:
-    li   aa, one_millisec
-    # bb = SysTick->CNT + aa
     lw   bb, STK_CNTL(xx)
+MILLIS1:
+    # bb = time of the end of this millisecond.  (Counted on from the end
+    # of the last one, not from the moment the loop noticed it: with the
+    # screen on that is up to a scan line later, about 2 % in the long run.)
+    li   aa, one_millisec
     add  bb, bb, aa
     # while  SysTick->CNT - bb  < 0
 MILLIS2:
@@ -4033,6 +4172,65 @@ MILLIS2:
     bnez tos, MILLIS1
 MILLIS3:
     pops
+    INEXT
+
+
+#if SND_BEEP
+    # beep ( hz ms -- )
+    # A tone on the buzzer.  Returns at once; the tone ends by itself.  A
+    # new BEEP cuts off the one that is on; 0 hz or 0 ms is silence.  The
+    # work is done by the drivers (snd.S): hz 12 and up (less is silence),
+    # the pitch is right to 2/3 us of the half period; ms up to 357000.
+    Head NOFLAGS, "BEEP"
+BEEP:
+    INEST
+    .byte t(DOLIT), l(SND_MS), t(STAR)                      # length in ticks
+    .byte t(SWAP), t(DOLIT32), ll(SND_HALF_HZ), t(SWAP), t(SLASH)
+    .byte t(BEEP1)
+
+    # ( ticks half-period -- )  and EXIT
+BEEP1:
+    mv   a0, tos
+    lw   a1, 0(stack)
+    lw   tos, 4(stack)
+    addi stack, stack, 8
+    jal  beep_start         # uses a0..a5
+    pop  ip
+    INEXT
+#endif
+
+
+    # RND ( n -- u )
+    # A random number, 0 <= u < n (n unsigned; 0 RND gives all 32 bits).
+    # Needs no seed: every call mixes the SysTick counter into the state,
+    # so the numbers depend on the moment of each call, and with that on
+    # the timing of the key presses.
+    Head NOFLAGS, "RND"
+RND:
+    INEST
+    .byte t(RAND), t(UMOD), t(DROP)     # (U/MOD by 0: all is remainder)
+    .byte t(EXIT)
+
+    # ( n -- u n )  u: 32 random bits, the xorshift (13, 17, 5) of the
+    # state and the counter.  A state of 0 would stay 0; it is 0 after
+    # reset, and could become 0 when the counter is mixed in.
+RAND:
+    li   xx, STK_BASEADDR
+    lw   aa, STK_CNTL(xx)
+    lw   bb, RAMOFF(U_RND)(rambase)
+    xor  bb, bb, aa
+    bnez bb, RAND1
+    mv   bb, rambase        # (any number but 0)
+RAND1:
+    slli aa, bb, 13
+    xor  bb, bb, aa
+    srli aa, bb, 17
+    xor  bb, bb, aa
+    slli aa, bb, 5
+    xor  bb, bb, aa
+    sw   bb, RAMOFF(U_RND)(rambase)
+    addi stack, stack, -4
+    sw   bb, 0(stack)
     INEXT
 
 
@@ -4270,5 +4468,6 @@ COLD4:
     # name address of the last word of the kernel
     .equ KLAST, 9b
 
+KEND:                    # (for the size reports: the end before the padding)
     .balign 64, 0xff     # the saved words begin at a page boundary
 CTOP:   # End of the kernel.  Must be 64-aligned

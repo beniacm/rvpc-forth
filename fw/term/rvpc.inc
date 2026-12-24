@@ -43,6 +43,14 @@
 #define KBD_CAPSLOCK 1          /* 1 = Caps Lock toggles letter case (no LED!)    */
 #endif
 
+#ifndef TERM_GFX
+#define TERM_GFX 1              /* 1 = graphics glyphs for codes 0x80..0xBF       */
+#endif                          /*     (gfx.inc, 512 bytes of flash); 0 = none    */
+
+#ifndef SND_BEEP
+#define SND_BEEP 1              /* 1 = buzzer tones from a SysTick interrupt      */
+#endif                          /*     (snd.S, about 150 bytes); 0 = none         */
+
 #if VID_MODE != 31 && VID_MODE != 23
 #error "VID_MODE must be 31 or 23"
 #endif
@@ -189,12 +197,16 @@
     .equ VID_BLINK,      0x10
 
     /* Interrupt priorities (PFIC_IPRIOR: bit 7 = preemption level, bit 6
-     * = sub-priority, smaller = more urgent).  All three interrupts are
-     * on the same preemption level, so none interrupts another: one
-     * 48-byte interrupt frame on the stack at most.  (The keyboard
-     * interrupt is only enabled while the line interrupt is not: kbd.S.) */
-    .equ KBD_IRQ_PRIO,   0x80
-    .equ VID_IRQ_PRIO,   0xC0
+     * = sub-priority, smaller = more urgent).  Video and keyboard are on
+     * preemption level 0 and do not interrupt one another.  (The keyboard
+     * interrupt is only enabled while the line interrupt is not: kbd.S.)
+     * The buzzer is alone on level 1: the other three interrupt its
+     * handler - a scan line must not wait for it, see snd.S - and it
+     * interrupts none.  So two 48-byte interrupt frames can be on the
+     * stack while a tone is on, else one.                                */
+    .equ KBD_IRQ_PRIO,   0x00       /* EXTI: PS/2 clock, screen off only                    */
+    .equ VID_IRQ_PRIO,   0x40       /* TIM2: scan line, and TIM1: frame                     */
+    .equ SND_IRQ_PRIO,   0x80       /* SysTick: buzzer                                      */
 
 /* ======================================================================
  * 3. DERIVED VIDEO CONSTANTS  (do not edit)
@@ -223,9 +235,10 @@
  * All driver RAM is one block [DRV_RAM_BASE, DRV_RAM_END):
  *
  *      2 line buffers    2 x VID_LB_BYTES     256 / 192 bytes
- *      variables                               20 bytes
+ *      variables (4 bytes of them the buzzer's) 20 bytes
  *      keyboard frames   2 x KBD_RING          32 bytes
- *      screen            VID_ROWS x VID_COLS  558 / 414 bytes (+2 to align)
+ *      screen            VID_ROWS x VID_COLS  558 / 414 bytes
+ *      buzzer            half period            2 bytes
  *
  * The line buffers are 128 bytes apart in both modes; in mode 23 the 32
  * bytes between them hold the keyboard frames.  DRV_RAM_BASE must be a
@@ -260,8 +273,7 @@
     .equ kbd_flags,      DRV_VARS + 13          /* byte: prefix and modifier state (KF_xxx)     */
     .equ kbd_head,       DRV_VARS + 14          /* byte: 2 * frames received (the interrupt's)  */
     .equ kbd_tail,       DRV_VARS + 15          /* byte: 2 * frames fetched  (kbd_poll's)       */
-                                                /* (DRV_VARS + 16, 4 bytes: free)               */
-                                                /* 3 bytes spare                                */
+    .equ snd_end,        DRV_VARS + 16          /* word: STK_CNT at the end of the tone (snd.S) */
 #if VID_MODE == 31
     .equ kbd_buf,        DRV_VARS + 20          /* KBD_RING halfwords: PS/2 frames, see kbd.S   */
     .equ vid_screen,     kbd_buf + 2 * KBD_RING /* VID_ROWS x VID_COLS characters, row by row   */
@@ -273,6 +285,11 @@
     .endif
 #endif
     .equ DRV_RAM_END,    (vid_screen + VID_ROWS * VID_COLS + 3) & ~3
+    .equ snd_half,       DRV_RAM_END - 2        /* half: buzzer half period, see snd.S (the 2   */
+                                                /* bytes that align the end of the screen)      */
+    .if ((VID_ROWS * VID_COLS) & 3) != 2
+    .error "snd_half: no spare half word behind the screen"
+    .endif
     .equ DRV_RAM_SIZE,   DRV_RAM_END - DRV_RAM_BASE
 
     /* kbd_flags bits */
@@ -288,6 +305,10 @@
     .equ KEY_F1,         0x81                   /* F1..F12 = 0x81..0x8C (F7 is not decoded)     */
     .equ KEY_F2,         0x82
     .equ KEY_F3,         0x83
+    .equ KEY_UP,         0xC9                   /* cursor keys: the letters I J K L with bit 7  */
+    .equ KEY_LEFT,       0xCA                   /* set; term_emit ignores 0xC0..0xFF            */
+    .equ KEY_DOWN,       0xCB
+    .equ KEY_RIGHT,      0xCC
 
     .equ KBD_MAP_LEN,    0x79                   /* scan codes 0x00..0x78 are in kbd_map         */
 
@@ -360,11 +381,19 @@
     .equ FLASH_KEY1,     0x45670123
     .equ FLASH_KEY2,     0xCDEF89AB
 
+    .equ STK_BASE,       0xE000F000             /* SysTick: 32-bit up counter               */
+    .equ STK_CTLR,       0x00                   /* bit 0 count, 1 interrupt, 2 HCLK (0: /8) */
+    .equ STK_SR,         0x04                   /* bit 0: compare flag, write 0 to clear    */
+    .equ STK_CNT,        0x08
+    .equ STK_CMP,        0x10
+    .equ SND_TICK_HZ,    6000000                /* the counter runs at HCLK / 8             */
+
     .equ PFIC_BASE,      0xE000E000
     .equ PFIC_IENR1,     0x100                  /* interrupts 0..31  */
     .equ PFIC_IENR2,     0x104                  /* interrupts 32..63 */
     .equ PFIC_IRER1,     0x180                  /* disable, interrupts 0..31 */
     .equ PFIC_IPRIOR,    0x400                  /* one byte per interrupt */
+    .equ IRQ_SYSTICK,    12
     .equ IRQ_EXTI7_0,    20
     .equ IRQ_TIM1UP,     35
     .equ IRQ_TIM2,       38

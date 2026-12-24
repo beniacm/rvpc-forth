@@ -17,8 +17,9 @@
  *
  * ----------------------------------------------------------------------
  * The screen is VID_ROWS x VID_COLS characters at vid_screen, row by row,
- * one ASCII code per byte.  Only codes 0x20..0x7F have glyphs; anything
- * else stored there directly shows as garbage (but does no harm).
+ * one character code per byte.  Codes 0x20..0x7F have glyphs (font.inc)
+ * and, with TERM_GFX, 0x80..0xBF (graphics, gfx.inc); anything else
+ * stored there directly shows as garbage (but does no harm).
  * The cursor is at (term_row, term_col); both are always inside the
  * screen, because the video interrupt uses them at any moment.  Write to
  * them only through term_at.
@@ -31,10 +32,13 @@
 /* ----------------------------------------------------------------------
  * term_emit - write one character at the cursor
  *
- * in:  a0 = character (bit 7 is ignored)
+ * in:  a0 = character (bits 8 and up are ignored; without TERM_GFX
+ *           bit 7 too)
  *        32..127  shown at the cursor; the cursor moves right and, after
  *                 the last column, to the start of the next line
  *                 (scrolling if that was the last line)
+ *       128..191  graphics, shown the same way (TERM_GFX)
+ *       192..255  ignored (TERM_GFX)
  *        13 CR    cursor to the start of the line
  *        10 LF    cursor down, same column; at the bottom the screen
  *                 scrolls up one line instead
@@ -45,7 +49,13 @@
  * clobbers: a0, a2, a3, a4, a5
  * ---------------------------------------------------------------------- */
 term_emit:
+#if TERM_GFX
+    andi  a0, a0, 0xFF
+    li    a2, 0xC0
+    bgeu  a0, a2, te_ret
+#else
     andi  a0, a0, 0x7F
+#endif
     lui   a5, %hi(RAM_ORG)
     lbu   a3, V(term_col)(a5)
     lbu   a4, V(term_row)(a5)

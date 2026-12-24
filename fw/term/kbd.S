@@ -64,9 +64,12 @@
  *
  * Key codes: ASCII; Enter 13, Backspace 8, Tab 9, Esc 27; Ctrl with
  * A-Z [ \ ] ^ _ and a-z gives 1..31; F1..F12 give 0x81..0x8C (F7 has
- * scan code 0x83 and is not decoded).  Keypad digits and "." always give
- * digits (no Num Lock).  All 0xE0-prefixed keys (arrows, Ins, Del, ...,
- * keypad Enter and "/") are ignored, except right Ctrl.  Alt is ignored.
+ * scan code 0x83 and is not decoded).  The cursor keys give KEY_UP,
+ * KEY_LEFT, KEY_DOWN, KEY_RIGHT: 0xC9..0xCC, which is "I", "J", "K",
+ * "L" with bit 7 set, so that AND with 0x7F makes those letters of
+ * them.  Keypad digits and "." always give digits (no Num Lock).  The
+ * other 0xE0-prefixed keys (Ins, Del, ..., keypad Enter and "/") are
+ * ignored, except right Ctrl.  Alt is ignored.
  * Caps Lock (KBD_CAPSLOCK) inverts the case of letters; the LED cannot
  * be lit because nothing is ever sent to the keyboard.
  * ----------------------------------------------------------------------
@@ -145,7 +148,7 @@ kbd_next:
     li    a3, 0x14
     beq   a2, a3, kbd_mod               /* Ctrl, left or (E0 14) right           */
     andi  a3, a1, KF_EXT
-    bnez  a3, kbd_next                  /* any other extended key or fake shift  */
+    bnez  a3, kbd_arrow                 /* another extended key or a fake shift  */
     li    a0, KF_LSH
     li    a3, 0x12
     beq   a2, a3, kbd_mod
@@ -200,6 +203,23 @@ kbd_ctrl:
 4:  mv    a0, a2
     ret
 
+kbd_arrow:                              /* a2 = the code behind E0, a1 = prefixes */
+    addi  a1, a1, -KF_EXT
+    bnez  a1, kbd_far                   /* a release                             */
+    addi  a3, a2, -0x75
+    li    a0, KEY_UP
+    beqz  a3, 5f                        /* E0 75                                 */
+    addi  a3, a3, 0x75 - 0x6B
+    addi  a0, a0, 1
+    beqz  a3, 5f                        /* E0 6B: left                           */
+    addi  a3, a3, 0x6B - 0x72
+    addi  a0, a0, 1
+    beqz  a3, 5f                        /* E0 72: down                           */
+    addi  a3, a3, 0x72 - 0x74
+    addi  a0, a0, 1
+    bnez  a3, kbd_far                   /* not E0 74 (right): no such key        */
+5:  ret
+
 kbd_mod:                                /* a0 = modifier bit, a1 = prefixes      */
     or    a4, a4, a0                    /* pressed                               */
     andi  a1, a1, KF_BRK
@@ -213,6 +233,7 @@ kbd_ext:
     ori   a4, a4, KF_EXT
 kbd_setflags:
     sb    a4, V(kbd_flags)(a5)
+kbd_far:                                /* (in reach of the short branches)      */
     j     kbd_next
 
 kbd_overrun:                            /* (also the way drv_init sets up)       */

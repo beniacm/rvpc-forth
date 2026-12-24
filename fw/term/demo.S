@@ -23,10 +23,11 @@
  * What you should see
  *
  *   RVPC 31x18@56Hz U    nnnn       mode; U = unrolled, L = looped pixels
- *   drv  nnnn font   768            flash bytes: drivers / font
+ *   drv  nnnn font  1280            flash bytes: drivers / font (768 without TERM_GFX)
  *   ram   nnn all   nnnn            driver RAM bytes / whole image in flash
  *   F1 fast F2 prog F3 era
  *   _                               blinking cursor; typed keys appear here
+ *                                   (the cursor keys as ^ < v >)
  *
  * and, at the right end of the top line, a number that is rewritten once
  * a second: how many times the main loop below went round during the last
@@ -131,7 +132,13 @@ main_key:
     beq   a0, a5, key_enter
     li    a5, 8
     beq   a0, a5, key_bs
-    li    a5, 0x80
+    addi  a5, a0, -KEY_UP               /* cursor keys show as ^ < v >           */
+    li    a4, 4
+    bgeu  a5, a4, 1f
+    LA    a4, msg_arrows
+    add   a4, a4, a5
+    lbu   a0, 0(a4)
+1:  li    a5, 0x80
     bgeu  a0, a5, main_loop             /* other function keys                   */
     jal   term_emit
     j     main_loop
@@ -338,3 +345,5 @@ msg_full:
     .asciz "page full\r\n"
 msg_bs:
     .asciz "\b \b"
+msg_arrows:
+    .ascii "^<v>"                       /* KEY_UP, KEY_LEFT, KEY_DOWN, KEY_RIGHT */

@@ -9,7 +9,9 @@
 #   make sim4                    the same for all four combinations
 #   make sim SIMOPT="--only idle,typing -v"    some of the scenarios, see tools/simcheck.py
 #   make EXTRA=-DVID_CURSOR_ULINE=1 ...   other options, see rvpc.inc section 1
+#                                (-DTERM_GFX=0: no graphics glyphs, -DSND_BEEP=0: no buzzer)
 #   make font                    regenerate font.inc from Olimex's chardefs.h
+#   make gfx                     regenerate gfx.inc (graphics glyphs, tools/mkgfx.py)
 #   make clean
 #
 #   MODE = 31   31x18 characters, 56 Hz   (Olimex VGA_MODE_31x18_56Hz)
@@ -55,10 +57,10 @@ export TMPDIR := $(CURDIR)/build/tmp
 ASFLAGS := -fno-pic -fno-pie -march=rv32ec_zicsr -mabi=ilp32e -pipe \
            -DVID_MODE=$(MODE) -DVID_UNROLLED=$(UNROLLED) $(EXTRA)
 
-SRC := main.S startup.S video.S kbd.S term.S demo.S rvpc.inc font.inc
+SRC := main.S startup.S video.S kbd.S term.S snd.S demo.S rvpc.inc font.inc gfx.inc
 CHARDEFS ?= ../../refs/RVPC/SOFTWARE/Demo-RVMON/src/chardefs.h
 
-.PHONY: all all4 sizes sim sim4 font clean
+.PHONY: all all4 sizes sim sim4 font gfx clean
 
 all: $(B)/term.bin $(B)/term.lst $(B)/term.size
 	@cat $(B)/term.size
@@ -104,6 +106,10 @@ sim4:
 font:
 	python3 -I tools/mkfont.py $(CHARDEFS) > font.inc.new
 	mv font.inc.new font.inc
+
+gfx:
+	python3 -I tools/mkgfx.py > gfx.inc.new
+	mv gfx.inc.new gfx.inc
 
 clean:
 	rm -rf build
