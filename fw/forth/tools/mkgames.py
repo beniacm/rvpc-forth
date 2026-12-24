@@ -5,8 +5,8 @@
 #
 # usage: python3 -I tools/mkgames.py BUILD_DIR [--games "NAME ..."]
 #                     [--emu PATH] [--nm PROG]
-#        --games  the games to put in, of paddle blocks trails, in this
-#                 order (default: paddle; gamekit always comes first)
+#        --games  the games to put in, of paddle blocks trails cave, in
+#                 this order (default: paddle; gamekit always comes first)
 #        ("make games" calls it, "make games GAMES='blocks trails'"
 #        for another choice; 31-column builds only)
 #
@@ -15,7 +15,7 @@
 # types examples/gamekit.fth and the games' files on its PS/2 keyboard,
 # each in a run of its own that starts from the flash the run before has
 # left.  A last run types TITLE and the image's name: the games' names
-# joined with "+", cut to 16 characters (PADDLE, BLOCKS+TRAILS).  The
+# joined with "+", cut to 16 characters (PADDLE, BLOCKS+TRAILS, CAVE).  The
 # flash of that run is written to BUILD_DIR/forth-16k-games.bin, after
 # these checks:
 #   - every line was taken (the checks of forthtest.py while typing);
@@ -23,7 +23,8 @@
 #     forth-16k.bin, and the flash behind the saved words is blank.  The
 #     two pages of the user's characters (144..159) are not the kernel's:
 #     they hold the shapes that the GLYPH! lines of the games' files
-#     made, and nothing else (the shapes that tools/mkgfx.py draws);
+#     made, and nothing else (the shapes that tools/mkgfx.py draws, and
+#     for cave.fth the pictures in forthtest.py);
 #   - tools/imageid.py reads the name out of the image, and as its
 #     version the number of blocks that were saved;
 #   - a simulated board that starts from the image alone knows the words,
@@ -38,7 +39,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import forthtest as ft
 
-GAMES = ["paddle", "blocks", "trails"]
+GAMES = ["paddle", "blocks", "trails", "cave"]
 
 
 def main():
@@ -156,6 +157,18 @@ def main():
         s.keys("\\e")
         s.now += 1200
         s.look("Esc in TRAILS", esc)
+    if "cave" in games:
+        s.page()
+        s.keys("cave\\r")
+        s.now += 400
+        found = []                                  # (the cave moves: one of three looks must be good)
+        for k in range(3):
+            s.look("CAVE", ft.cave_flying(b, found))
+            s.now += 12
+        s.look("CAVE", lambda v, rows: None if None in found else "; ".join(found))
+        s.keys("\\e")
+        s.now += 200
+        s.look("Esc in CAVE", esc)
     s.final.append(ft.expect_erases(0))
     s.final.append(lambda res: None if res.flash == image else "the flash changed while the games ran")
     s.run()

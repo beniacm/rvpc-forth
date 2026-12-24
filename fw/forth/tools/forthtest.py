@@ -10,8 +10,8 @@
 #        --only   scenarios to run (basic ram save errors video turnkey
 #                 marker title cut cut-ops words see scratch names byaddr
 #                 kit code recurse gfx glyph beep list change change-full
-#                 change-game arrows stacks paddle blocks trails rows
-#                 bench);
+#                 change-game arrows stacks paddle blocks trails cave
+#                 rows bench);
 #                 --quick: basic, save, title, see, scratch, names, byaddr,
 #                 kit, code, recurse, gfx, glyph, beep, arrows and one cut
 #        -v       show all failed checks of a run, not just the first six
@@ -44,20 +44,21 @@
 # gfx and beep also look at the picture (with the checks of
 # ../term/tools/simcheck.py: every scan line of a frame against the screen
 # buffer and the font) and at the buzzer pin (--pinlog).  arrows presses
-# the cursor keys (raw scan codes, --ps2).  paddle, blocks and trails type
-# the games of examples/ in, line by line as a user would, play them with
-# the players' keys, letters and cursor keys, and compare screen and tones
-# with what should happen; for blocks, which is played by one and by two,
-# the test has the game a second time, in Python.  All type gamekit.fth in
-# first.  They leave pictures in BUILD_DIR/../manual/ (default build
+# the cursor keys (raw scan codes, --ps2).  paddle, blocks, trails and cave
+# type the games of examples/ in, line by line as a user would, play them
+# with the players' keys, letters and cursor keys, and compare screen and
+# tones with what should happen; for blocks, which is played by one and by
+# two, the test has the game a second time, in Python, and for cave the
+# flight of the bat.  All type gamekit.fth in first.  They leave pictures in BUILD_DIR/../manual/ (default build
 # only).  Every code from 128 on that a game has on a screen must be one
 # of the graphics characters that there are (128 .. 159), one that the
 # game is known to draw with (GAME_CODES), and, if it is a user's
 # character (144 .. 159), one that has a shape in the flash.  After a
 # game's file was typed in, the user's characters must have the shapes
-# that ../term/tools/mkgfx.py draws for it.  glyph tests GLYPH! and
+# that ../term/tools/mkgfx.py draws for it (those of cave.fth are drawn
+# here: CAVE_BAT, CAVE_ROCK).  glyph tests GLYPH! and
 # GLYPH@ with a look at the flash after every step.
-# rows types the four files in, in two groups, and lets SEE
+# rows types the five files in, in three groups, and lets SEE
 # list every colon word of them: none may be longer than three rows of
 # the screen.
 
@@ -2592,7 +2593,7 @@ def sc_beep(b, nostall=False):
 # -------------------------------------------------------------------- games
 # Words of the games' files that are there only to make the shapes: the
 # file itself throws them away again (EMPTY), they are never saved.
-THROWN = {"paddle.fth": ["HALF", "DOTS"]}
+THROWN = {"paddle.fth": ["HALF", "DOTS"], "cave.fth": ["LOWERED", "TAKE"]}
 
 
 def glyph_ms(line):
@@ -2739,10 +2740,81 @@ SHAPE = {}
 for _game in sorted(mkgfx.GAME_GLYPHS):
     for _code, _key in mkgfx.GAME_GLYPHS[_game]:
         assert SHAPE.setdefault(_key, _code) == _code, "one shape, two codes: " + _key
+
+# cave.fth draws its own: the bat with its wings up and with its wings
+# down, 8 x 6 pixels, and the two ends of a column of rock, each two cells
+# wide.  The file has the same pictures, the bat's as binary numbers.
+CAVE_BAT = [mkgfx.pic("""
+    #......#
+    ##.##.##
+    ########
+    .######.
+    ..####..
+    ...##...
+    ........
+    ........"""), mkgfx.pic("""
+    ..#..#..
+    ..####..
+    .######.
+    ########
+    ##.##.##
+    #......#
+    ........
+    ........""")]
+CAVE_ROCK = [mkgfx.pic("""
+    ########
+    ########
+    .#######
+    .#######
+    ..####.#
+    ...##...
+    ...#....
+    ........"""), mkgfx.pic("""
+    ########
+    ########
+    #######.
+    ######..
+    #####...
+    ####....
+    .###....
+    ..#....."""), mkgfx.pic("""
+    .....#..
+    ....###.
+    ...#####
+    ..######
+    .#######
+    .#######
+    ########
+    ########"""), mkgfx.pic("""
+    ........
+    ...#....
+    ..###...
+    ######..
+    #######.
+    ########
+    ########
+    ########""")]
+CAVE_ROOF = (131, 135, 139, 143)                    # the upper half of a cell and quarters below it
+CAVE_FLOOR = (140, 141, 142, 143)                   # the lower half and quarters above it
+CAVE_HANG, CAVE_STAND = 156, 158                    # the ends of the rock: + 1 for the right half
+
+
+def cave_shapes():
+    """The 16 characters of cave.fth, 144 on.  For each picture of the bat
+    six: the picture 0, 2, 4 and 6 pixel rows down, as far as it is in its
+    own cell, then for 4 and 6 rows down the part in the cell below."""
+    out = []
+    for bat in CAVE_BAT:
+        strips = [["." * 8] * k + bat + ["." * 8] * (8 - k) for k in (0, 2, 4, 6)]
+        out += [st[:8] for st in strips] + [st[8:] for st in strips[2:]]
+    return out + CAVE_ROCK
+
+
 GAME_CODES = {
     "paddle": set(range(128, 160)),                 # quarter blocks, round dots
     "blocks": set(c for c, _ in mkgfx.GAME_GLYPHS["blocks"]),   # block, box, lines and corners of the frame
     "trails": {143} | set(c for c, _ in mkgfx.GAME_GLYPHS["trails"]),   # wall (a full block), trails, heads, cross
+    "cave": set(CAVE_ROOF + CAVE_FLOOR) | set(range(144, 160)),         # roof, floor, rock; the bat, the rock's ends
 }
 
 
@@ -2754,6 +2826,9 @@ def game_glyphs(*games):
         if g == "paddle":
             for m in range(16):
                 ug[8 * m:8 * m + 8] = mkgfx.font_bytes(mkgfx.dots(m))
+        elif g == "cave":
+            for m, rows in enumerate(cave_shapes()):
+                ug[8 * m:8 * m + 8] = mkgfx.font_bytes(rows)
         else:
             for code, key in mkgfx.GAME_GLYPHS[g]:
                 ug[8 * (code - USER_FIRST):8 * (code - USER_FIRST) + 8] = mkgfx.font_bytes(mkgfx.SHAPES[key][1])
@@ -2766,7 +2841,8 @@ def expect_glyphs(*games):
         got, want = user_glyphs(res.flash, res.b), game_glyphs(*games)
         bad = [USER_FIRST + k for k in range(USER_N) if got[8 * k:8 * k + 8] != want[8 * k:8 * k + 8]]
         if bad:
-            return "after %s the user's characters %s do not have the shapes that mkgfx.py draws" % (
+            return "after %s the user's characters %s do not have the shapes that mkgfx.py draws " \
+                   "(for cave.fth: CAVE_BAT and CAVE_ROCK)" % (
                 " and ".join(g + ".fth" for g in games), bad)
     return fn
 
@@ -3617,6 +3693,421 @@ def sc_trails(b, nostall=False):
     return g
 
 
+# The cave (examples/cave.fth).  The gaps of the rock come from RND, so a
+# flight is watched for what holds whatever they are: the cave is made of
+# air and of columns of rock as the file says, nine apart, the bat is drawn
+# where the game's cells say it is, it falls when left alone and rises
+# after a key, something ends the flight.  What a tick does is then shown
+# with the game's own words at the prompt, where nothing is left to
+# chance, against the flight of the bat in Python.
+CAVE_X = 6                                          # the bat's column
+CAVE_GAP = 5                                        # rows of a gap
+
+
+def cave_vars(b, v):
+    """The cells of the cave game, read from a dump: G and T of gamekit.fth
+    are the first of the data space (the fifth and sixth cell of G are the
+    points and a copy of the best flight), Y VY GAP HIGH come next."""
+    a, d = v["mem"]
+    o = b.syms["DPP"] - a
+    n = [int.from_bytes(d[o + 4 * k:o + 4 * k + 4], "little", signed=True) for k in range(11)]
+    return {"pts": n[4], "best": n[5], "t": n[6], "y": n[7], "vy": n[8], "gap": n[9], "high": n[10]}
+
+
+def cave_column(g, half):
+    """The 17 codes of a column of rock, rows 1..17: the gap begins in row
+    g; half 0 is the left half of the column, 1 the right one."""
+    return [143] * (g - 2) + [CAVE_HANG + half] + [32] * CAVE_GAP + [CAVE_STAND + half] + [143] * (12 - g)
+
+
+def cave_bat(y, vy):
+    """Where the bat is drawn and with what: {(column, row): code}.  y is
+    its height in sixteenths of a row, vy its speed (rising: wings down)."""
+    row, q = y >> 4, y >> 2 & 3
+    c = 144 + q + (6 if vy < 0 else 0)
+    cells = {(CAVE_X, row): c}
+    if q > 1:
+        cells[(CAVE_X, row + 1)] = c + 2
+    return cells
+
+
+def cave_parse(rows):
+    """The cave on a screen: (bat, rocks, None), or (None, None, what is
+    wrong).  bat: {(x, y): code} of all cells that show a part of the bat;
+    rocks: [(column of the left half, top row of the gap)], from the left.
+    A cell with the bat in it may hide anything (the bat is drawn where it
+    has crashed)."""
+    bat = dict(((x, y), ord(ch)) for y in range(1, 18) for x, ch in enumerate(rows[y]) if 144 <= ord(ch) <= 155)
+    fits = []
+    for x in range(31):
+        col = [ord(rows[y][x]) for y in range(1, 18)]
+        seen = [k for k in range(17) if (x, k + 1) not in bat]
+        rock = [(g, h) for g in range(3, 12) for h in (0, 1) if all(col[k] == cave_column(g, h)[k] for k in seen)]
+        air = all(col[k] == 32 if 0 < k < 16 else col[k] in (CAVE_FLOOR if k else CAVE_ROOF) for k in seen)
+        if not rock and not air:
+            return None, None, "column %d is neither air nor a column of rock with a gap of %d rows: %s" % (
+                x, CAVE_GAP, " ".join("%d" % c for c in col))
+        fits.append([] if air and not rock else rock)
+    halves = {}
+    for x, rock in enumerate(fits):
+        if len(rock) > 1:                           # the bat hides the rock's end: the other half says what it is
+            rock = [(g, h) for g, h in rock if (g, 1 - h) in (fits[x + 1 - 2 * h] if 0 <= x + 1 - 2 * h < 31 else [])]
+        if len(rock) > 1:
+            return None, None, "column %d: cannot tell what rock it is" % x
+        for g, h in rock:
+            halves.setdefault((x - h, g), set()).add(h)
+    rocks = sorted(halves)
+    for x, g in rocks:
+        if halves[(x, g)] != set(h for h in (0, 1) if 0 <= x + h <= 30):
+            return None, None, "the column of rock at %d has not its two halves side by side" % x
+    for (x0, g0), (x1, g1) in zip(rocks, rocks[1:]):
+        if x1 - x0 != 9 or abs(g1 - g0) > 3:
+            return None, None, "columns of rock at %s: they should be 9 columns apart, and the gap of one at " \
+                               "most 3 rows higher or lower than that of the one before" % rocks
+    return bat, rocks, None
+
+
+def cave_look(b, v, rows):
+    """A look at a flight: (state, None), or (None, what is wrong - also
+    when the look fell into a tick, which shows for a moment a cave that
+    has moved and a bat or a column 30 that have not yet).  state: the
+    game's cells and "rocks" as cave_parse gives them."""
+    st = cave_vars(b, v)
+    bat, rocks, err = cave_parse(rows)
+    if err:
+        return None, err
+    if bat != cave_bat(st["y"], st["vy"]):
+        return None, "the bat is drawn in %s; with Y %d and VY %d it should be %s" % (
+            bat, st["y"], st["vy"], cave_bat(st["y"], st["vy"]))
+    m = re.match(r" {7}(\d+) +(?:ok +)?BEST +(\d+)(?: ok)? *$", rows[0])
+    if not m or [int(x) for x in m.groups()] != [st["pts"], st["best"]] or st["high"] != st["best"]:
+        return None, "row 0 is %r; the game's cells have %d points, the best flight %d (HIGH: %d)" % (
+            rows[0], st["pts"], st["best"], st["high"])
+    st["rocks"] = rocks
+    return st, None
+
+
+def cave_flying(b, found):
+    """Check for a look at CAVE soon after its start, when only the screen
+    is known: found gets None if it shows the cave, one column of rock on
+    its way, the bat in its column and no points, else what is wrong.  A
+    look may fall into a tick, so several are taken and one must be good."""
+    def fn(v, rows):
+        bat, rocks, err = cave_parse(rows)
+        if not err and (not bat or any(x != CAVE_X or not 5 < y < 11 for x, y in bat) or len(rocks) != 1):
+            err = "the bat in %s, rock at %s" % (bat, rocks)
+        if not err and not re.match(r" {7}0 +BEST +0 *$", rows[0]):
+            err = "row 0 is %r" % rows[0]
+        if not err and v["mem"][1][b.syms["vid_blink"] - v["mem"][0]] != 0:
+            err = "cursor not hidden"
+        found.append(err)
+    return fn
+
+
+class CaveModel:
+    """The flight of the bat and the cave, tick by tick, as cave.fth has
+    them; for ticks that are run at the prompt, where each one moves the
+    cave by a column of air or leaves it where it is."""
+
+    def __init__(self, best=0):
+        self.y, self.vy, self.gap = 128, -6, 7
+        self.cols = {}                              # x: (gap, half) of the columns that are rock
+        self.pts, self.best, self.hit, self.ticks = 0, best, False, 0
+
+    def rock(self, half):
+        self.cols[30] = (self.gap, half)
+
+    def tick(self, world, flap=False):
+        if flap:
+            self.vy = -6
+        if world:
+            self.cols = dict((x - 1, c) for x, c in self.cols.items() if x > 0)
+        self.vy = min(self.vy + 1, 4)
+        self.y += self.vy
+        for x, row in cave_bat(self.y, self.vy):
+            g = self.cols[x][0] if x in self.cols else None
+            if row < 2 or row > 16 or (g is not None and not g <= row < g + CAVE_GAP):
+                self.hit = True
+        if world and 4 in self.cols and 5 not in self.cols:
+            self.pts += 1
+            self.best = max(self.best, self.pts)
+        self.ticks += 1
+
+    def rocks(self):
+        return sorted(set((x - h, g) for x, (g, h) in self.cols.items()))
+
+
+def sc_cave(b, nostall=False):
+    """examples/cave.fth, typed in behind gamekit.fth and played."""
+    if b.cols != 31:
+        return []                                   # the games are laid out for 31 columns
+    g = Game(b, "cave", "cave.fth")
+    s = g.play
+    s.codes = GAME_CODES["cave"]
+    blink = b.syms["vid_blink"]
+    seen = []                                       # the looks at flights: (state or None, error)
+    note = {}
+
+    def watch(v, rows):
+        seen.append(cave_look(b, v, rows))
+        if v["mem"][1][blink - v["mem"][0]] != 0:
+            return "cursor not hidden"
+
+    def looks(n, step=30):
+        """n looks at the flight: their places in seen.  Some may fall
+        into a tick; good() sorts them out."""
+        first = note.setdefault("looks", 0)
+        note["looks"] += n
+        for k in range(n):
+            s.look("the flight", watch)
+            s.now += step - 5
+        return first, first + n
+
+    def good(span, least):
+        st = [x[0] for x in seen[span[0]:span[1]] if x[0]]
+        if len(st) < least:
+            return None, "only %d of %d looks at the flight show a cave and a bat as they should be; the " \
+                         "others: %s" % (len(st), span[1] - span[0],
+                                         " / ".join(sorted(set(x[1] for x in seen[span[0]:span[1]] if x[1]))))
+        return st, None
+
+    def ended(what, best=None):
+        def fn(v, rows):
+            st = cave_vars(b, v)
+            if not re.match(r" {7}\d+ +ok +BEST +%d *$" % st["high"], rows[0]):
+                return "%s: row 0 is %r, expected the points, ok and BEST %d" % (what, rows[0], st["high"])
+            if v["mem"][1][blink - v["mem"][0]] != 16:
+                return "%s: cursor not switched on again" % what
+            if best is not None and st["high"] != note.get(best):
+                return "%s: the best flight is %d, it was %s" % (what, st["high"], note.get(best))
+        return fn
+
+    # --- the first screen: ENTER at the prompt, nothing moves ----------------
+    def first(v, rows):
+        st, err = cave_look(b, v, rows)
+        if err:
+            return err
+        if (st["y"], st["vy"], st["gap"], st["t"], st["pts"], st["rocks"]) != (128, -6, 7, 17, 0, []):
+            return "ENTER leaves the bat at %d going %d, GAP %d, T %d, %d points and rock at %s" % (
+                st["y"], st["vy"], st["gap"], st["t"], st["pts"], st["rocks"])
+        if v["mem"][1][blink - v["mem"][0]] != 0:
+            return "cursor not hidden"
+        note["roof"] = len(set(rows[1])) > 1 and len(set(rows[17])) > 1
+    s.t("page enter", None, check=first, extra=300)
+    s.picture("the cave before the flight")
+    s.t("page 1 cursor", "ok", shown="")
+
+    # --- a flight: the bat left alone, then the three keys -------------------
+    s.keys("cave\\r")
+    t0 = s.now
+    s.now = t0 + 200
+    alone = looks(20)                               # 0.6 s: eleven ticks or so
+
+    def falls(v, rows):
+        st, err = good(alone, 12)
+        if err:
+            return err
+        ys = [x["y"] for x in st]
+        if st[0]["vy"] >= 0 or min(ys) >= ys[0]:
+            return "the flight should begin with the bat rising: Y %s" % ys
+        if st[-1]["vy"] < 2 or ys[-1] < min(ys) + 4:
+            return "after 0.7 s without a key the bat should be falling: Y %s, VY %d" % (ys, st[-1]["vy"])
+        if any(c - a > 3 * 4 or a - c > 3 * 6 for a, c in zip(ys, ys[1:])):     # (a look or two may be missing)
+            return "the bat jumps: Y %s" % ys
+        if any(len(x["rocks"]) != 1 or not 4 <= x["rocks"][0][1] <= 10 for x in st):
+            return "one column of rock should be on its way, its gap in a row from 4 to 10: %s" % [
+                x["rocks"] for x in st]
+        xs = [x["rocks"][0][0] for x in st]
+        if any(not 0 <= a - c <= 1 for a, c in zip(xs, xs[1:])) or not 3 <= xs[0] - xs[-1] <= 7:
+            return "the rock should come nearer, a column at a time, every second tick: at %s" % xs
+    s.look("the bat falls", falls)
+    flaps = []                                      # when the keys were pressed, ms
+    for key, name in ((" ", "space"), ("w", "W"), ("^", "cursor up")):
+        before = looks(2, 20)
+        flaps.append(s.now)
+        s.press(key)
+        s.now += 170                                # (the key is seen in the next tick; the bat rises for six)
+        after = looks(5, 25)
+
+        def rises(v, rows, before=before, after=after, name=name):
+            st0, err0 = good(before, 1)
+            st1, err1 = good(after, 3)
+            if err0 or err1:
+                return err0 or err1
+            if any(x["vy"] >= 0 for x in st1) or st1[-1]["y"] >= st0[-1]["y"] - 3:
+                return "%s should make the bat rise: Y %d and VY %d before, then Y %s, VY %s" % (
+                    name, st0[-1]["y"], st0[-1]["vy"], [x["y"] for x in st1], [x["vy"] for x in st1])
+        s.look("the bat rises after " + name, rises)
+        s.now += 200
+    snap = os.path.join(b.out, "%s-%d.png" % (s.name, len(s.snaps)))
+    s.snap(True, "the game in play")
+    # --- ... and left alone again it hits something ---------------------------
+    s.now = t0 + 6000
+    lost = looks(3, 100)
+
+    def crashed(v, rows):
+        st, err = good(lost, 3)
+        if err:
+            return err
+        if len(set((x["y"], x["t"], x["pts"]) for x in st)) != 1:
+            return "the flight should be over, but the game goes on: %s" % st
+        if st[0]["pts"] > 2 or st[0]["best"] != st[0]["pts"]:
+            return "%d points and the best flight %d: no more than two columns were to be passed, " \
+                   "and it was the first flight" % (st[0]["pts"], st[0]["best"])
+        note["pts"], note["y"] = st[0]["pts"], st[0]["y"]
+    s.look("the flight is over", crashed)
+    s.picture("the cave after the flight")
+    # --- any key: a new flight, with the best one shown; Esc ends it --------------
+    s.keys("x")
+    s.now += 350
+    again = looks(3)
+
+    def anew(v, rows):
+        st, err = good(again, 1)
+        if err:
+            return err
+        if st[0]["pts"] != 0 or st[0]["best"] != note.get("pts") or not 100 < st[0]["y"] < 130 or \
+                len(st[0]["rocks"]) != 1 or st[0]["rocks"][0][0] < 25:
+            return "after a key a new flight should have begun, with the best one shown: %s" % st[0]
+    s.look("a new flight", anew)
+    s.keys("\\e")
+    s.now += 250
+    s.look("Esc during a flight", ended("Esc during a flight", "pts"))
+    # --- a flight without a key, and Esc as the key after it -------------------
+    s.keys("cave\\r")
+    t1 = s.now
+    s.now = t1 + 4000
+    over = looks(2, 100)
+    s.keys("\\e")
+    s.now += 250
+
+    def left(v, rows):
+        st, err = good(over, 2)
+        if err:
+            return err
+        if st[0]["y"] != st[1]["y"] or st[0]["y"] < 200:
+            return "a bat that is left alone should have fallen to the floor or onto rock: Y %d, then %d" % (
+                st[0]["y"], st[1]["y"])
+        note["high"] = max(note.get("pts", 0), st[0]["pts"])
+        return ended("Esc after a flight", "high")(v, rows)
+    s.look("Esc after a flight", left)
+
+    # --- single ticks at the prompt, against the model -------------------------
+    # nb: n ticks in which the cave stands (T is odd in each); wb: n ticks,
+    # each moves the cave by a column of air; up: n ticks with a beat of
+    # the wings before each.  All say HIT if the bat has hit something.
+    s.page()
+    s.t(": nb 0 swap 0 do 4 t ! beat or loop if .\" HIT\" then ;")
+    s.t(": wb 0 swap 0 do 3 t ! beat or loop if .\" HIT\" then ;")
+    s.t(": up 0 swap 0 do flap 4 t ! beat or loop if .\" HIT\" then ;")
+    points = []                                     # when a tick at the prompt gave a point, ms
+
+    def model(line):
+        """What a line of ENTER, n GAP !, k ROCK, FLAP, n NB, n WB, n UP
+        should leave."""
+        m = CaveModel(note.get("model", 0))
+        w = line.split()
+        for k, x in enumerate(w):
+            if x == "gap":
+                m.gap = int(w[k - 1])
+            elif x == "rock":
+                m.rock(int(w[k - 1]))
+            elif x == "flap":
+                m.vy = -6
+            elif x in ("nb", "wb", "up"):
+                for _ in range(int(w[k - 1])):
+                    m.tick(x == "wb", x == "up")
+        return m
+
+    def prompt(line, what):
+        """Type such a line and hold the screen and the game's cells
+        against the model."""
+        m = model(line)
+        note["model"] = m.best
+        if m.pts:
+            points.append(s.now)
+
+        def fn(v, rows):
+            st = cave_vars(b, v)
+            bat, rocks, err = cave_parse(rows)
+            if err:
+                return "%s: %s" % (what, err)
+            best = max(m.best, note.get("high", 0))
+            if (st["y"], st["vy"], st["pts"], st["high"]) != (m.y, m.vy, m.pts, best):
+                return "%s: after %d ticks the bat is at %d going %d, with %d points, best %d; expected at %d " \
+                       "going %d, %d points, best %d" % (what, m.ticks, st["y"], st["vy"], st["pts"], st["high"],
+                                                         m.y, m.vy, m.pts, best)
+            if bat != cave_bat(m.y, m.vy) or rocks != m.rocks():
+                return "%s: the bat is drawn in %s and there is rock at %s; expected %s and %s" % (
+                    what, bat, rocks, cave_bat(m.y, m.vy), m.rocks())
+            want = " {7}%d +BEST +%d%s ok *$" % (m.pts, best, "HIT" if m.hit else "")
+            if not re.match(want, rows[0]):
+                return "%s: row 0 is %r, expected %d, BEST %d and %s" % (
+                    what, rows[0], m.pts, best, "HIT" if m.hit else "no HIT")
+        s.t(line, None, check=fn, extra=250 + 5 * m.ticks)
+        return m
+
+    def last(line, kind, n, what, hit):
+        """Two lines: line with n - 1 ticks of that kind at its end, which
+        the bat must get through, and with n, where it hits something
+        (hit) or gets a point.  n is what the model says, and the number
+        given is there for the reader."""
+        z = [k for k in range(1, 60) if model("%s %d %s" % (line, k, kind)).hit or
+             model("%s %d %s" % (line, k, kind)).pts][0]
+        assert z == n, (what, z)
+        a = prompt("%s %d %s" % (line, n - 1, kind), what + ", a tick before")
+        z = prompt("%s %d %s" % (line, n, kind), what)
+        assert not a.hit and not a.pts and z.hit == hit and z.pts == (not hit), what
+        return z
+
+    prompt("enter 10 nb", "ten ticks")
+    prompt("enter 10 nb flap 4 nb", "a beat of the wings")
+    last("enter", "nb", 46, "down to the floor", True)
+    last("enter", "up", 20, "up to the roof", True)
+    # a column of rock, drawn half by half as COLUMN does, comes up to the
+    # bat: its left half is in the bat's column after 24 ticks, its right
+    # half after 25.  Through the gap, and when the rock is two columns
+    # behind the bat, the point:
+    last("enter 8 gap ! 0 rock 1 wb 1 rock", "wb", 26, "through the gap", False)
+    # onto the rock that stands on the floor, and, after a beat of the
+    # wings, onto the one that hangs from the roof
+    last("enter 3 gap ! 0 rock 1 wb 1 rock", "wb", 23, "onto the standing rock", True)
+    last("enter 11 gap ! 0 rock 1 wb 1 rock 13 wb flap", "wb", 10, "onto the hanging rock", True)
+    prompt("enter", "the best flight is kept")
+
+    def judge(res):
+        ts = [(t[0][0] / 48000.0, t) for t in tones(s.edges)]
+        is_tone = lambda t, hz, ms: tone_fault(t, hz, ms, what="") is None
+        flap = [at for at, t in ts if is_tone(t, 880, 20) and at < t0 + 6000]
+        if len(flap) != 3 or any(not 0 <= at - key < 90 for at, key in zip(flap, flaps)):
+            return "tones of 880 Hz, 20 ms at %s ms; expected one within 90 ms after each of the three keys, " \
+                   "at %s ms" % (["%.0f" % at for at in flap], ["%.0f" % at for at in flaps])
+        crash = [at for at, t in ts if is_tone(t, 110, 400)]
+        if len(crash) != 2 or not t0 < crash[0] < t0 + 5500 or not t1 < crash[1] < t1 + 3400:
+            return "tones of 110 Hz, 400 ms (the flight is over) at %s ms; expected one in each of the two " \
+                   "flights that were not ended with Esc" % ["%.0f" % at for at in crash]
+        pt = [at for at, t in ts if is_tone(t, 1760, 30)]
+        if len([at for at in pt if at < t1]) != note.get("pts") or \
+                len([at for at in pt if at > points[0]]) != len(points) or len(pt) != note["pts"] + 1:
+            return "tones of 1760 Hz, 30 ms (a point) at %s ms; expected %s in the first flight and one for " \
+                   "the point at the prompt" % (["%.0f" % at for at in pt], note.get("pts"))
+        if not note.get("roof"):
+            return "roof and floor of the first screen have no rough edge"
+        if b.default and os.path.exists(snap):
+            os.makedirs(b.manual, exist_ok=True)
+            shutil.copyfile(snap, os.path.join(b.manual, "cave.png"))
+        g.info.append("cave.fth: " + g.typing.summary(g.kit.data))
+        g.info.append(codes_note("cave", [s]))
+        g.info.append("  played: %d of %d looks at the flights fell into a tick; three keys, three beats of the "
+                      "wings (880 Hz); the first flight ended with %d points at Y %d (110 Hz), the best flight "
+                      "was %d; at the prompt the bat hit floor, roof and both rocks and got through a gap "
+                      "(1760 Hz); %d frames checked" % (
+                          sum(1 for x in seen if not x[0]), len(seen), note["pts"], note["y"], note["high"],
+                          len(s.picres)))
+    s.final.append(judge)
+    return g
+
+
 def colon_words(name):
     """The names of the colon words of a source file in ../examples."""
     return [l.split()[1] for l in fth_lines(name)[0] if l.startswith(": ")]
@@ -3627,13 +4118,14 @@ SEE_LONGER = {}                                     # name: reason - words that 
 
 
 class Rows(Session):
-    """The four sources of ../examples typed in, in two groups that must
-    each fit into the flash together (all four do not), then SEE over
+    """The five sources of ../examples typed in, in three groups that must
+    each fit into the flash together (all five do not), then SEE over
     every colon word of them: a word is meant to be read on the screen and
     typed in again, so none may take more than SEE_ROWS rows of the 31
     columns."""
-    GROUPS = [["gamekit.fth", "blocks.fth", "trails.fth"], ["gamekit.fth", "paddle.fth"]]
-    FILES = ["gamekit.fth", "blocks.fth", "trails.fth", "paddle.fth"]
+    GROUPS = [["gamekit.fth", "blocks.fth", "trails.fth"], ["gamekit.fth", "paddle.fth"],
+              ["gamekit.fth", "cave.fth"]]
+    FILES = ["gamekit.fth", "blocks.fth", "trails.fth", "paddle.fth", "cave.fth"]
 
     def __init__(self, build):
         Session.__init__(self, build, "rows")
@@ -3679,7 +4171,7 @@ class Rows(Session):
                     0x4000 - 8 - fcp, b.syms["VTOP"] - b.syms["PAD_GAP"] - dp)
         words = [(name, w) for name in self.FILES for w in colon_words(name)]
         if len(set(w for name, w in words)) != len(words):
-            self.failures.append("a name is used twice in the four files")
+            self.failures.append("a name is used twice in the five files")
             return self
         seen = {}
 
@@ -4110,6 +4602,7 @@ SCENARIOS = [
     ("paddle", sc_paddle, False, False),
     ("blocks", sc_blocks, False, False),
     ("trails", sc_trails, False, False),
+    ("cave", sc_cave, False, False),
     ("rows", sc_rows, False, False),
     ("bench", sc_bench, False, False),
 ]

@@ -200,11 +200,19 @@ What to know about them:
 - `GLYPH!` is typed as a command, outside colon definitions (the example
   games have such lines at the top). Inside a word it works too:
   `paddle.fth` makes its 16 dots in a loop.
+- `cave.fth` is the example to read for making shapes from pictures. Its
+  bat is typed in as two pictures in binary, as the heart above. Two short
+  words then read a picture back with `GLYPH@` and make five more
+  characters of it: the same picture 2, 4 and 6 pixel rows further down,
+  and for 4 and 6 rows the part that reaches into the cell below. With
+  these the bat moves in steps of a quarter of a row.
 - The shapes stay through power-off, `SAVE`, `EMPTY` and the `MARKER`
   words: forgetting a program does not take its shapes back. Only
   `FACTORY-RESET` erases them (to full blocks again).
 - There is one set of 16 for the whole flash, so the shapes of one program
-  at a time. `paddle.fth` makes round dots of all 16. `blocks.fth` and
+  at a time. `paddle.fth` makes round dots of all 16. `cave.fth` takes
+  all 16 too: twelve for its bat and four for the ends of its rock.
+  `blocks.fth` and
   `trails.fth` share two (144 block, 145 box) and have 146-151 (lines and
   corners) and 152-154 (ball, ring, cross) for themselves, so these two
   can be in the flash together. An image with `paddle.fth` and an image
@@ -257,11 +265,11 @@ keys. Ins, Del, Home, End and the page keys give nothing.
 
 ## Examples
 
-`fw/forth/examples/` has three games, written in Forth for the 31-column
+`fw/forth/examples/` has four games, written in Forth for the 31-column
 build. Each makes the shapes it draws with at its top, with `GLYPH!` (see
 "Characters of your own"). This Forth keeps no source text, so the files are meant to be typed
 in: no line is longer than 60 characters, and each file comes in parts that
-fit the RAM dictionary and end with `SAVE`. All three games need
+fit the RAM dictionary and end with `SAVE`. All four games need
 `gamekit.fth`, which is typed in first. No word in these files takes more
 than three rows of the screen when `SEE` lists it, so that a word can be
 read on the board and typed in again.
@@ -272,13 +280,20 @@ read on the board and typed in again.
 | `paddle.fth` | `PADDLE` | Bat and ball for two, drawn with quarter-block points (62 x 36 of them), so the ball, a round dot, and the bats move in steps of half a character. One press of a key moves a bat one row. A bat sends the ball back as a wall would; a ball that comes from outside onto an end of a bat (its end point or the corner next to it) goes back the way it came; a ball that passes above or below a bat flies on to the edge of the screen, and the other player has a point. Nine points win. | W up, S down | I up, K down, or cursor up, down |
 | `blocks.fth` | `BLOCKS` | Pieces of four cells fall into a well; a full row vanishes. For one player, with speed, pieces, rows and the best number of rows (kept until power-off) beside the well, or for two side by side: the one whose well fills up first loses. Every eight rows the pieces fall faster. Space halts the game. | A left, D right, W turn, S drop | J left, L right, I turn, K drop, or the cursor keys (up turns, down drops) |
 | `trails.fth` | `TRAILS` | A duel for two. Each steers a head that never stops and leaves a trail. Who runs into the wall or a trail loses the round; both in the same step is a draw. The heads get faster during a round. Five rounds win. | W up, A left, S down, D right | I up, J left, K down, L right, or the cursor keys |
+| `cave.fth` | `CAVE` | A game for one, with one key. A bat flies through a cave that comes from the right. The bat falls all the time; a key makes it flap its wings once, which lifts it a little more than a row. Every ninth column of the cave is rock, with a gap of five rows: each one that the bat gets past is a point. Touching rock, roof or floor ends the flight; then any key starts a new one. The top row has the points and the best flight since power-on. The bat is drawn with 12 characters of the game's own, so it moves in steps of a quarter of a row and flaps. | Space, W or cursor up: a beat of the wings | |
 
 `BLOCKS` first shows the keys and asks for one or two players; one player
 alone may use either set of keys. Esc ends every game.
 
+A tick of `CAVE` is 50 ms of waiting and the work, which took 1 ms in the
+simulator, and 4 ms on every second tick, when the cave moves a column: a
+column in 107 ms, rock about once a second. The bat falls a row in four
+ticks at most. It runs on the board; `cave.fth` says in its comments which
+numbers make it easier or harder.
+
 In flash, `gamekit.fth` takes 420 bytes and 28 bytes of data space,
 `paddle.fth` 1,240 and 16, `blocks.fth` 2,400 and 16, `trails.fth` 816 and
-none. Each file begins with a `MARKER`, whose part of the flash starts on a
+none, `cave.fth` 1,328 and 16. Each file begins with a `MARKER`, whose part of the flash starts on a
 new page of 64 bytes: that can cost up to 60 bytes more. The shapes take
 none of this room. A flash without
 saved words has room for 3,752 bytes; when the first thing saved is a
@@ -289,7 +304,12 @@ called"). `gamekit.fth`, `blocks.fth` and
 `trails.fth` have room together too, but `trails.fth` gives five of the
 round dots of `paddle.fth` other shapes.
 `paddle.fth` and `blocks.fth` do not fit together any more.
-`NOKIT`, `NOPADDLE`, `NOBLOCKS` and `NOTRAILS` remove the files again (they
+`cave.fth` gives all 16 characters shapes of its own: saved together with
+another game, only the one that was typed in last looks right
+(`gamekit.fth`, `paddle.fth` and `cave.fth` leave 648 bytes of flash
+free).
+`NOKIT`, `NOPADDLE`, `NOBLOCKS`, `NOTRAILS` and `NOCAVE` remove the files
+again (they
 are `MARKER` words: each also removes what was typed in after it).
 
 `make -C fw/forth games` makes `fw/forth/build/31-looped/forth-16k-games.bin`
@@ -298,7 +318,8 @@ saved in it. `make -C fw/forth games GAMES="blocks trails"` puts other
 games in. The simulator types the files in for that;
 the kernel part is the same as in `forth-16k.bin`, but for the shapes of
 the games' characters. With `paddle.fth` alone,
-2,016 bytes of flash and 68 of data space stay free for words of your own.
+2,016 bytes of flash and 68 of data space stay free for words of your own;
+with `cave.fth` alone (`GAMES="cave"`) 1,928 and 68.
 
 ### Scratch memory for a program
 
@@ -457,7 +478,8 @@ Forth. It is the reference for the rules above.
 
 `make games` types `TITLE` too: the image with `paddle.fth` is called
 `PADDLE`, the one of `GAMES="blocks trails"` is `BLOCKS+TRAILS` (the names
-of the games joined with `+`, cut to 16 characters). `forth-16k.bin` has no
+of the games joined with `+`, cut to 16 characters), the one of
+`GAMES="cave"` is `CAVE`. `forth-16k.bin` has no
 name.
 
 ## Building
@@ -505,7 +527,7 @@ interface enabled, so the board can be reflashed at any time.
 | Path | What |
 | --- | --- |
 | `fw/term/` | Console drivers in assembly: VGA text video, PS/2 keyboard, terminal, buzzer. Also builds as a stand-alone terminal test (`make -C fw/term`). |
-| `fw/forth/` | The Forth: `forth.S` (modified RV003eForth) and `main.S` (memory map). `examples/` has the three games and the words they share. |
+| `fw/forth/` | The Forth: `forth.S` (modified RV003eForth) and `main.S` (memory map). `examples/` has the four games and the words they share. |
 | `emu/` | `ch32emu`, a CH32V003 / RVPC simulator: CPU, timers, flash, a VGA "monitor" that writes PNGs, a PS/2 keyboard. See `emu/README.md`. |
 | `tools/` | `fetch-refs.sh`. |
 
