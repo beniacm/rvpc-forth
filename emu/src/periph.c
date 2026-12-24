@@ -1521,6 +1521,8 @@ static struct {
 } flstat;
 
 int flash_nonerased_mode;       /* 0 = AND bits, 1 = refuse, 2 = fault */
+unsigned long flash_cut_at;     /* --flash-cut N: power fails after the N-th operation */
+unsigned long flash_ops;        /* program and erase operations so far */
 
 static void flash_irq(void)
 {
@@ -1535,6 +1537,14 @@ static void flash_begin(void)
     ev_set(EV_FLASH, M.cyc + cycles_for_us(M.opt.flash_ms * 1000.0));
     if (M.opt.flash_stall)
         M.deadline = 0;         /* the CPU stalls on its next flash fetch */
+    /* --flash-cut: the operation itself is done (operations are applied
+     * as a whole when they start); the power goes before anything else
+     * happens.  The reset is a timed request: it runs from the CPU loop. */
+    if (++flash_ops == flash_cut_at) {
+        logmsg("flash operation %lu done: power cut", flash_ops);
+        timed_add(time_ms(M.cyc), TE_RESET, 0, NULL);
+        M.deadline = 0;
+    }
 }
 
 static void flash_event(void)

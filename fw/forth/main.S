@@ -46,29 +46,35 @@
  *   -------  ----  ------------------------------------------------------
  *   0x000     868  driver block (rvpc.inc): 2 line buffers, variables,
  *                  keyboard ring, 31 x 18 screen.      (23 columns: 660)
- *   0x364      64  user area: 16 cells ('BOOT BASE tmp #TIB >IN HLD 'EVAL
- *                  CONTEXT CP DP LAST, C, accumulator, FCP FLAST FDP, 1
- *                  free).  (The video interrupt reads 32 bytes behind the
- *                  screen without using them: these.)
- *   0x3A4      80  terminal input buffer (TIB)
- *   0x3F4     512  RAM dictionary: new words, until SAVE or EMPTY.
- *                                                      (23 columns: 704)
- *   0x5F4      32  relocation map: 1 bit per 16-bit cell of the RAM
- *                  dictionary                          (23 columns: 44)
- *   0x614     156  variable space (VARIABLE, CREATE, ALLOT), growing up
+ *   0x364      68  user area: 17 cells ('BOOT BASE tmp #TIB >IN HLD 'EVAL
+ *                  CONTEXT CP DP LAST, C, accumulator, FCP FLAST FDP, the
+ *                  state of RND, the end of the dictionary's room).  (The
+ *                  video interrupt reads 32 bytes behind the screen
+ *                  without using them: these.)
+ *   0x3A8      64  terminal input buffer (TIB)
+ *   0x3E8     576  RAM dictionary: new words, until SAVE or EMPTY, growing
+ *                  up from 0x3E8; and the call table, growing down from
+ *                  0x628: 2 bytes for every colon word of the user, in
+ *                  RAM or in flash, and 2 for the next one.  See "The
+ *                  call table" in forth.S.             (23 columns: 768)
+ *   0x628      36  relocation map: 1 bit per 16-bit cell of the RAM
+ *                  dictionary                          (23 columns: 48)
+ *   0x64C     148  variable space (VARIABLE, CREATE, ALLOT), growing up
  *                  from DP.  The 36 bytes above HERE are scratch (TOKEN
  *                  puts the word it parsed there, number output is built
- *                  downwards from PAD = HERE + 36), so 120 bytes can be
- *                  allotted.                           (23 columns: 160)
- *   0x6B0     112  data stack, 28 cells, growing down from 0x720.  (The
+ *                  downwards from PAD = HERE + 36), so 112 bytes can be
+ *                  allotted.                           (23 columns: 152)
+ *   0x6E0      96  data stack, 24 cells, growing down from 0x740.  (The
  *                  top of stack is in a register.)
- *   0x720     224  return stack, growing down from 0x800: 32 cells for
+ *   0x740     192  return stack, growing down from 0x800: 24 cells for
  *                  Forth, and 2 x 48 bytes for the frames that the CPU
  *                  pushes when an interrupt is taken (two: the line
  *                  interrupt can come in the middle of the buzzer's).
  *
  *   No stack is checked for overflow.  The return stack runs into the
  *   data stack, the data stack into the scratch area and the variables.
+ *   (The tests fill the RAM with a pattern and report how much of each
+ *   stack was ever used: "stack marks" in tools/forthtest.py.)
  *
  * Flash, 0x0000 .. 0x4000 (16384 bytes; programmed through 0x08000000)
  *
@@ -78,8 +84,9 @@
  *           graphics, 64 characters (TERM_GFX)              512 bytes
  *           Forth kernel, padded to a multiple of 64       see "make sizes"
  *   CTOP    saved words: a chain of blocks, each written by one SAVE
- *           (8 bytes of header and the words) or by APP! (8 bytes).  See
- *           "The dictionary in flash" in forth.S.
+ *           (8 bytes of header and the words) or by APP! (8 bytes).  The
+ *           block of a MARKER begins a page (64 bytes).  See "The
+ *           dictionary in flash" in forth.S.
  *   0x4000  end
  *
  * Registers (see forth.S): x3 = NEXT, x4 = DOLST, x5 = DOCON, x7 =

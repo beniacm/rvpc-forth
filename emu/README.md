@@ -54,6 +54,7 @@ USART1 output goes to stdout; warnings, reports and dumps go to stderr.
 | `--pinlog F`, `--vcd F` | every pin change with its cycle stamp, as CSV or VCD |
 | `--cost K=V,...`, `--cost-preset simple` | change the cycle model |
 | `--flash-nostall`, `--flash-ms X`, `--flash-nonerased and\|refuse\|fault` | flash controller variants |
+| `--flash-cut N` | power-cycle right after the N-th flash operation (program or erase) has been done |
 | `--ebreak-exit` | `ebreak` ends the run (handy for test programs) |
 
 Exit status: 0 normal, 1 an `--expect` string is missing, 2 usage error,

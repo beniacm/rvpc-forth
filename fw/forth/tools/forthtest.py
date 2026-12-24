@@ -8,8 +8,10 @@
 #                     [--stock RV003eForth.bin] [--only NAME,...] [--quick]
 #                     [--jobs N] [-v]
 #        --only   scenarios to run (basic ram save errors video turnkey
-#                 marker cut words see scratch names byaddr kit code
-#                 recurse gfx beep arrows paddle blocks trails rows bench);
+#                 marker cut cut-ops words see scratch names byaddr kit code
+#                 recurse gfx beep list change change-full change-game arrows
+#                 stacks paddle blocks trails rows
+#                 bench);
 #                 --quick: basic, save, see, scratch, names, byaddr, kit,
 #                 code, recurse, gfx, beep, arrows and one cut
 #        -v       show all failed checks of a run, not just the first six
@@ -47,7 +49,7 @@
 # with what should happen; for blocks, which is played by one and by two,
 # the test has the game a second time, in Python.  All type gamekit.fth in
 # first.  They leave pictures in BUILD_DIR/../manual/ (default build
-# only).  rows types all four files in, one behind the other, and lets SEE
+# only).  rows types the four files in, in two groups, and lets SEE
 # list every colon word of them: none may be longer than three rows of
 # the screen.
 
@@ -151,6 +153,17 @@ ARROW_CODES = {"^": 0x75, "<": 0x6B, "_": 0x72, ">": 0x74}
 ARROW_LETTERS = {"^": "i", "<": "j", "_": "k", ">": "l"}
 
 
+# Every run starts with the RAM full of this byte (the kernel clears what
+# it uses, but not the stacks), and the RAM is looked at when the run is
+# over: what still holds the pattern at the far end of each stack was never
+# used.  (name, bytes of data stack unused, bytes of return stack unused,
+# overflow on purpose) of every run:
+LINE_MAX = 64                       # TIB_SIZE of the kernel: the longest input line
+STACK_FILL = 0xA5
+STACK_MARKS = []
+STACK_MIN = (8, 16)                 # at least so many bytes of each must stay unused
+
+
 class Session:
     """One simulator run: lines to type, times, expectations."""
 
@@ -176,6 +189,8 @@ class Session:
         self.final = []             # callbacks(result) for the end of the run
         self.failures = []
         self.info = []
+        self.deep = False           # True: the run overflows a stack on purpose
+        self.stack_free = None      # (data stack, return stack): bytes never used
 
     # ---------------------------------------------------------------- script
     def allowance(self, line):
@@ -213,8 +228,15 @@ class Session:
         """Type a line and Enter.  The screen must end with the line as it
         shows (shown, default: as typed) followed by out.  check(vars, rows)
         may examine the dump as well and return an error text.  blind: no
-        look at the screen after this line."""
-        self.keys(line.replace("\\", "\\\\") + "\\r")
+        look at the screen after this line.  A colon definition that is
+        longer than the input buffer is typed as two lines."""
+        if len(line) > LINE_MAX and line.startswith(": "):
+            cut = line.rindex(" ", 0, LINE_MAX - 1)
+            self.keys(line[:cut].replace("\\", "\\\\") + "\\r")
+            self.now += self.allowance(line[:cut])
+            self.keys(line[cut + 1:].replace("\\", "\\\\") + "\\r")
+        else:
+            self.keys(line.replace("\\", "\\\\") + "\\r")
         self.now += self.allowance(line) + extra
         want = None
         if out is not None:
@@ -305,13 +327,15 @@ class Session:
     def run(self, extra_args=()):
         b = self.b
         flash = os.path.join(b.out, self.name + ".flash")
+        ram = os.path.join(b.out, self.name + ".ram")
         # The simulator takes 32 dump requests per run.  A scenario with
         # more is simply run again, from the start, for the next 32 (the
         # simulation is deterministic).
         dumps, part = [], 0
         while True:
             cmd = [b.emu, b.elf, "--ms", "%.0f" % (self.now + 20), "--key-ms", str(self.key_ms),
-                   "--stats", "--save-flash", flash] + self.args + list(extra_args)
+                   "--stats", "--save-flash", flash, "--ram-fill", str(STACK_FILL),
+                   "--save-ram", ram] + self.args + list(extra_args)
             if self.load:
                 cmd += ["--load-flash", self.load]
             for d in self.dumps[32 * part:32 * part + 32]:
@@ -335,6 +359,18 @@ class Session:
             if 32 * part >= len(self.dumps) or rc != 0:
                 break
         self.runs = part
+        if os.path.exists(ram):
+            image = open(ram, "rb").read()
+            os.remove(ram)
+            sy = b.syms
+
+            def unused(lo, hi):
+                n = 0
+                while lo + n < hi and image[lo + n - sy["RAM_start"]] == STACK_FILL:
+                    n += 1
+                return n
+            self.stack_free = (unused(sy["VTOP"], sy["SPP"]), unused(sy["SPP"], sy["RAM_end"]))
+            STACK_MARKS.append((self.name,) + self.stack_free + (self.deep,))
         if len(dumps) < self.ndumps:
             self.failures.append("only %d of %d dumps (run ended early)" % (len(dumps), self.ndumps))
         for num, want, what, check, exact in self.checks:
@@ -400,7 +436,7 @@ class Session:
         rows = [data[o + r * self.b.cols:o + (r + 1) * self.b.cols].decode("latin-1")
                 for r in range(self.b.rows)]
         v = {}
-        for name in ("BOOT", "BASE", "CONTEXT", "CP", "DP", "LAST", "FCP", "FLAST", "FDP"):
+        for name in ("BOOT", "BASE", "CONTEXT", "CP", "DP", "LAST", "FCP", "FLAST", "FDP", "SLOT"):
             o = s["U_" + name] - addr
             v[name] = int.from_bytes(data[o:o + 4], "little")
         v["row"] = data[s["term_row"] - addr]
@@ -433,6 +469,9 @@ class Result:
         p, out = s["CTOP"], []
         while True:
             n = self.h(p)
+            if n == 0 and p < s["Flash_end"]:       # a seal: on at the next page
+                p = (p | 63) + 1
+                continue
             if not (p < n <= s["Flash_end"]) or n & 3:
                 break
             out.append((p, n, self.h(p + 2), self.h(p + 4), self.h(p + 6)))
@@ -451,7 +490,7 @@ class Result:
         while na >= s["CTOP"]:
             if na >= fcp:
                 raise Failed("name address 0x%04x is behind the last block" % na)
-            n = self.flash[na] & 0x3F
+            n = self.flash[na] & 0x1F
             names.append(self.flash[na + 1:na + 1 + n].decode("latin-1"))
             link = self.h(na - 2)
             if link >= na:
@@ -524,7 +563,7 @@ def sc_basic(b, nostall=False):
     long = "1 1 + 1 + 1 + 1 + 1 + 1 + 1 +"       # 29 characters
     s.edit(long + " 7 8\\b\\b\\b\\b 2 + .", long + " 2 + .", "10 ok")
     s.page()
-    full = "1 drop " * 11 + "9 ."                           # 80 characters: the buffer is full,
+    full = "1 drop " * 8 + "1  8 + ."                       # 64 characters: the buffer is full,
     s.edit(full + "xyz", full, "9 ok")                      # more is not taken, Enter still ends it
     s.t("page 3 4 at-xy 65 emit", None,
         check=lambda v, rows: None if rows[4][3] == "A" and rows[0].strip() == ""
@@ -557,9 +596,9 @@ def define_set(s):
     s.t(": ab dup 5 > abort\" too big\" . ;")
 
 
-def use_set(s, v=True, sq=9):
+def use_set(s, v=True, sq=9, cube=27):
     s.page()
-    s.t("3 sq . 3 cube . -5 sgn . 0 sgn . 7 sgn .", "%d 27 -1 0 1 ok" % sq)
+    s.t("3 sq . 3 cube . -5 sgn . 0 sgn . 7 sgn .", "%d %d -1 0 1 ok" % (sq, cube))
     s.t("cnt . wh . fr . dl .", "5 3 10 10 ok")
     s.t("hi2", "Hello! ok")
     s.t("hex lit16 . lit32 . decimal neg16 .", "FC02 8123FC02 -1022 ok")
@@ -586,16 +625,16 @@ def sc_ram(b, nostall=False):
 
     s.look("start", note)
     s.t(": sq dup * ; : cube dup sq * ;")
-    s.t(": sq dup + ;", "reDef sq ok")                      # redefinition
-    s.t("3 sq . 3 cube .", "6 27 ok")                       # cube keeps the old one
+    s.t(": sq dup + ;", "change sq ok")                     # a colon word again: it is replaced,
+    s.t("3 sq . 3 cube .", "6 18 ok")                       # for cube too
     s.t(": two 2 0 do 3 0 do j . i . loop loop ; two", "0 0 0 1 0 2 1 0 1 1 1 2 ok")
     s.t(": q 0 0 ?do 9 . loop 9 6 do i . 3 = if leave then loop ; 3 q", "6 ok")
     s.t(": dn 0 10 do i . -4 +loop ; dn", "10 6 2 ok")
     s.page()
     s.t(": aft1 3 for aft i . then next ; aft1", "2 1 0 ok")
-    s.t(": x1 1 nosuch 2 ;", "nosuch?")                      # an error inside a definition:
+    s.t(": x1 1 nosuch 2 ;", "nosuch? ok")                      # an error inside a definition:
     s.t("x1", "x1?")                                        # ... the definition is gone
-    s.t(": bad then ;", "structure")
+    s.t(": bad then ;", "structure ok")
     s.t("bad", "bad?")
     s.t(": x1 3 ; x1 . dn", "3 10 6 2 ok")                   # and the dictionary is in order
     s.t("empty", "ok", check=emptied)
@@ -644,11 +683,11 @@ def sc_save(b, nostall=False):
     s.t("2 p4 . hi3 getv .", "16 Hello!Hello! 8 ok")
     # round 3: a redefinition, and a word that uses both
     s.page()
-    s.t(": sq 1+ ; : mix 4 sq 4 cube + ;", "reDef sq ok")
-    s.t("mix . save mix .", "69 69 ok", extra=250)
+    s.t(": sq 1+ ; : mix 4 sq 4 cube + ;", "change sq ok")
+    s.t("mix . save mix .", "25 25 ok", extra=250)          # (cube, saved long ago, calls the new sq)
     s.reset()
-    use_set(s, v=False, sq=4)
-    s.t("2 p4 . hi3 mix . 4 sq .", "16 Hello!Hello! 69 5 ok")
+    use_set(s, v=False, sq=4, cube=12)
+    s.t("2 p4 . hi3 mix . 4 sq .", "4 Hello!Hello! 25 5 ok")   # (p4 is sq sq)
     s.t("here .", None, check=lambda v, rows: None if v["DP"] == v["FDP"] == b.syms["DPP"] + 16
         else "DP after 2 variables and 8 bytes: 0x%x" % v["DP"])
     s.final.append(flash_clean)
@@ -672,14 +711,25 @@ def sc_errors(b, nostall=False):
     s.t(": w1 " + body + ";")
     s.t("icreate big f1", "ok", check=lambda v, rows: seen.update(cp=v["CP"]) or (
         None if 12 <= sy["RMAP"] - v["CP"] < 90 else "test: %d bytes left" % (sy["RMAP"] - v["CP"])))
-    # a colon definition that does not fit any more is taken back
-    s.t(": w2 " + body + ";", "RAM full")
+    # a colon definition that does not fit any more is taken back, and
+    # the rest of its text is skipped: on the same line (the ok is for the
+    # line's end) ...
+    s.t(": w2 " + body + ";", "RAM full ok")
     s.t("w2", "w2?", check=lambda v, rows: None if v["CP"] == seen["cp"] and v["LAST"] == v["CONTEXT"]
         else "the unfinished word was not taken out")
     s.t("w1 . big h@ .", "14 65535 ok")
     s.page()
+    # ... and on the lines that follow, up to its ";": nothing of it is
+    # executed (the store would hit the kernel's variables)
+    s.t(": w4 " + body, "RAM full")
+    s.t("1 2 3 0 base ! depth . words", "")
+    s.t("w1 . ; depth . w1 .", "0 14 ok", check=lambda v, rows: None if v["BASE"] == 10 else "BASE changed")
+    s.t(": w5 1 nope", "nope?")                              # the same after another error;
+    s.t("2 0 base !", "")
+    s.t(": w6 5 ; w6 . depth .", "5 0 ok")                   # a new definition ends the skipping too
+    s.page()
     s.t("icreate big2 f1", "RAM full")                       # runs out while a RAM word runs
-    s.t(": w3 ;", "RAM full")
+    s.t(": w3 ;", "RAM full ok")
     s.t("w1 .", "14 ok")
     # data space
     free = sy["VAR_SIZE"] - sy["PAD_GAP"]
@@ -691,10 +741,11 @@ def sc_errors(b, nostall=False):
     s.t("empty", "ok", check=lambda v, rows: None if v["DP"] == sy["DPP"] else "EMPTY: DP not back")
     # flash: full blocks until one does not fit
     s.page()
-    s.t(": f1 %d for -1 , next ;" % ((sy["RDICT_SIZE"] - 12) // 4 - 1))
+    # (the call table has the slot of f1 and a free one: 4 bytes)
+    s.t(": f1 %d for -1 , next ;" % ((sy["RDICT_SIZE"] - 16) // 4 - 1))
     s.t("save", "ok", extra=60)
-    block = 8 + sy["RDICT_SIZE"]                            # a block that fills the RAM dictionary
-    room = sy["Flash_end"] - sy["CTOP"] - 8 - 28             # after f1's block
+    block = 8 + sy["RDICT_SIZE"] - 4                        # a block that fills the RAM dictionary
+    room = sy["Flash_end"] - sy["CTOP"] - 8 - 30             # after f1's block
     n = 0
     while room >= block:
         n += 1
@@ -752,7 +803,7 @@ def sc_turnkey(b, nostall=False):
     s.t(": app .\" APP-RUNS\" cr ;")
     s.t("' app app!", "save first")
     s.t("save ' app app!", "ok", extra=200, check=lambda v, rows: None
-        if v["BOOT"] == v["FLAST"] + 4 else "'BOOT is not the word app")
+        if v["BOOT"] == v["FLAST"] + 6 else "'BOOT is not the word app")
     s.reset(boot=1500)                                      # the turnkey waits a second for Esc
     s.look("turnkey after reset", lambda v, rows: None
            if rows[0].startswith("APP-RUNS") and not any("eForth" in r for r in rows)
@@ -800,8 +851,10 @@ def sc_marker(b, nostall=False):
         check=lambda v, rows: seen.update(fcp=v["FCP"], dp=v["DP"]))
     s.t(": x 1 ; marker m1", "save first")
     s.t("empty marker m1 : a1 21 ; variable av : a2 a1 a1 + ;")
+    # (MARKER has given up the rest of the page that the flash was used to)
+    up = lambda a: (a + 63) & ~63
     s.t("a2 . m1 a2", "42 a2?", check=lambda v, rows: None          # a pending marker = EMPTY
-        if (v["FCP"], v["DP"], v["CP"]) == (seen["fcp"], seen["dp"], sy["RDICT"]) else "pending marker")
+        if (v["FCP"], v["DP"], v["CP"]) == (up(seen["fcp"]), seen["dp"], sy["RDICT"]) else "pending marker")
     s.t("m1", "m1?")
     s.t("marker m1 : a1 21 ; variable av : a2 a1 a1 + ;")
     s.t("save : b1 a2 1+ ; save b1 .", "43 ok", extra=400)
@@ -812,7 +865,7 @@ def sc_marker(b, nostall=False):
     s.t("c1", "c1?")
     s.t("b1 . : c2 55 ; c2 .", "43 55 ok")
     s.t("m1", "ok", extra=250, check=lambda v, rows: None            # c2 was pending: gone too
-        if (v["FCP"], v["DP"], v["CP"]) == (seen["fcp"], seen["dp"], sy["RDICT"])
+        if (v["FCP"], v["DP"], v["CP"]) == (up(seen["fcp"]), seen["dp"], sy["RDICT"])
         else "after the marker: FCP, DP or CP are not what they were before it")
     s.page()
     s.t("c2", "c2?")
@@ -839,14 +892,15 @@ def sc_cut(b, nostall=False, quick=False):
     for cut in ([150] if quick else list(range(25, 420, 9))):
         s = Session(b, "cut%03d" % cut, nostall)
         seen = {}
-        s.t(": keep 11 ; save", "ok", extra=100, check=lambda v, rows, seen=seen: seen.update(fcp=v["FCP"]))
+        s.t(": keep 11 ; save", "ok", extra=100, check=lambda v, rows, seen=seen: seen.update(last=v["FLAST"]))
         s.t(": l1 " + body + ";")
         s.t(": l2 " + body + ";")
         s.keys("save\\r")
         s.reset(at=s.now + cut, boot=700)
 
         def after(v, rows, seen=seen):
-            seen["done"] = v["FCP"] != seen["fcp"]
+            # (not FCP: that moves too when the cleanup seals a page)
+            seen["done"] = v["FLAST"] != seen["last"]
             if "eForth" not in rows[1]:
                 return "no banner"
             if not seen["done"] and v["LAST"] != v["FLAST"]:
@@ -862,12 +916,136 @@ def sc_cut(b, nostall=False, quick=False):
         s.final.append(flash_clean)
         s.final.append(lambda r, seen=seen: expect_words(
             ["l3", "l2", "l1", "keep"] if seen.get("done") else ["l3", "keep"])(r))
-        s.final.append(lambda r, seen=seen: None if seen.get("done") or 1 <= r.erases <= 5 else
-                       "%s page erases to clean up after the cut SAVE (expected 1..5)" % r.erases)
+        s.final.append(lambda r, seen=seen: None if seen.get("done") or 0 <= r.erases <= 5 else
+                       "%s page erases to clean up after the cut SAVE (expected 0..5)" % r.erases)
         s.final.append(lambda r, seen=seen: None if not seen.get("done") or r.erases == 0 else
                        "%s page erases although the SAVE was complete" % r.erases)
         out.append(s)
     return out
+
+
+class Cuts(Session):
+    """Power failures by the count of flash operations.  make(name, n,
+    tail) gives the session: n None for a run without a cut, else the
+    run in which the power goes after operation n; tail False: the run
+    ends with the part that is to be cut (it tells how many operations
+    there are).  first(name) is a session that ends before that part
+    (None: the part begins with the session's first power cycle).  After
+    every cut the flash up to kept(result of the first run) must be as it
+    was: no block that was good before is touched."""
+
+    def __init__(self, build, name, make, first=None, kept=None, nostall=False):
+        Session.__init__(self, build, name, nostall)
+        self.make, self.first, self.kept = make, first, kept
+
+    def take(self, x, what):
+        self.failures += ["(%s) %s" % (what, f) for f in x.failures]
+        self.checks += x.checks
+        self.now += x.now
+        self.result = x.result
+        return not x.failures
+
+    def run(self, extra_args=()):
+        whole = self.make(self.name + "-all", None, True)
+        whole.run()
+        if not self.take(whole, "without a cut"):
+            return self
+        part = self.make(self.name + "-part", None, False)
+        part.run()
+        if not self.take(part, "the part to cut"):
+            return self
+        if self.first is None:
+            m = re.search(r"power-cycle reset at .* (\d+) flash operations so far", part.text0)
+            if not m:
+                self.failures.append("no power cycle in the run without a cut")
+                return self
+            n0 = int(m.group(1))
+        else:
+            before = self.first(self.name + "-before")
+            before.run()
+            if not self.take(before, "the part before"):
+                return self
+            n0 = before.result.prog16 + before.result.erases
+        n1 = part.result.prog16 + part.result.erases
+        keep = self.kept(whole.result) if self.kept else self.b.syms["CTOP"]
+        good = whole.result.flash[:keep]
+        runs = []
+        for n in range(n0 + 1, n1 + 1):
+            s = self.make("%s-%d" % (self.name, n), n, True)
+            s.args += ["--flash-cut", str(n)]
+            runs.append((n, s))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda x: x[1].run(), runs))
+        for n, s in runs:
+            if "flash operation %d done: power cut" % n not in s.text0:
+                s.failures.append("the power was not cut")
+            elif s.result.flash[:keep] != good:
+                s.failures.append("flash below 0x%04x, where the good blocks are, has changed" % keep)
+            self.take(s, "power cut after flash operation %d" % n)
+        self.info.append("%s: flash operations %d to %d, the power cut after each of them in turn"
+                         % (self.name, n0 + 1, n1))
+        if n1 - n0 < 2:
+            self.failures.append("only %d flash operation(s) to cut" % (n1 - n0))
+        return self
+
+
+def sc_cut_ops(b, nostall=False):
+    """The power fails after each single flash operation of a marker that
+    takes saved words away, and of the cleanup after a SAVE that was cut:
+    the next start puts the flash in order, the blocks before are as they
+    were, and work goes on."""
+    sy = b.syms
+    body = "0 " + "1 + " * 14
+    seen = {}
+
+    def tail(s, gone, new):
+        """After the last start: the old word is there, the others are
+        not, a new SAVE works."""
+        s.look("after the cut", lambda v, rows: None if "eForth" in rows[1] or s.whole else "no banner")
+        s.page()
+        s.t("keep .", "11 ok")
+        for w in gone:
+            s.t(w, w + "?")
+        s.t(": %s keep 1+ ; save %s ." % (new, new), "12 ok", extra=150)
+        s.reset()
+        s.t("%s . keep ." % new, "12 11 ok")
+        s.final.append(flash_clean)
+        s.final.append(expect_words([new, "keep"]))
+
+    def marker(name, n, end=True, upto=False):
+        s = Session(b, name, nostall)
+        s.whole = n is None
+        s.t(": keep 11 ; save", "ok", extra=150)
+        s.t("marker m1")
+        s.t(": l1 " + body + ";")
+        s.t(": l2 " + body + ";")
+        s.t("save : l3 l1 l2 + ; save l3 .", "28 ok", extra=900)
+        if upto:
+            return s
+        s.keys("m1\\r")
+        s.now += 1300                               # the erases, and a start if the power went
+        if end:
+            tail(s, ["l1", "l3", "m1"], "n1")
+        return s
+
+    def cleanup(name, n, end=True):
+        s = Session(b, name, nostall)
+        s.whole = False
+        s.t(": keep 11 ; save", "ok", extra=150)
+        s.t(": l1 " + body + ";")
+        s.t(": l2 " + body + ";")
+        s.t(": l3 " + body + ";")
+        s.keys("save\\r")
+        s.reset(at=s.now + 400, boot=700)           # in the middle of the words
+        s.now += 800                                # the cleanup, and one more start
+        if end:
+            tail(s, ["l1", "l3"], "n1")
+        return s
+
+    kept = lambda res: res.chain()[0][0][1]         # the end of the block of keep
+    return [Cuts(b, "cut-marker", marker, first=lambda name: marker(name, None, upto=True), kept=kept,
+                 nostall=nostall),
+            Cuts(b, "cut-cleanup", cleanup, kept=kept, nostall=nostall)]
 
 
 def sc_words(b, nostall=False):
@@ -959,9 +1137,9 @@ class RamDict:
         self.words = {}
         na, end = v["LAST"], v["CP"]
         while na >= sy["RDICT"]:
-            n = self.byte(na) & 0x3F
+            n = self.byte(na) & 0x1F
             name = self.data[na + 1 - self.base:na + 1 + n - self.base].decode("latin-1")
-            ca = (na + 1 + n + 1) & ~1
+            ca = ((na + 1 + n + 1) & ~1) + (2 if self.byte(na) & 0x20 else 0)   # (the cell of its slot)
             self.words.setdefault(name, (ca, end))
             end = na - 2
             link = self.half(na - 2)
@@ -1114,8 +1292,8 @@ def sc_see_misc(b):
     s.t(SEE_SQ + " : t7 $fc02 $8123fc02 -1022 100000 0 ;")
     s.t("42 constant c1 variable v1 create a1 12 allot variable v2")
     s.t("7 v1 ! 5 a1 ! 9 v2 ! see c1", "42 CONSTANT c1 ok")
-    s.t("see v1 see a1", "CREATE v1 4 ALLOT \\ 7 CREATE a1 12 ALLOT \\ 5 ok")
-    s.t("see v2 save see a1", "CREATE v2 4 ALLOT \\ 9 CREATE a1 12 ALLOT \\ 5 ok", extra=250)
+    s.t("see v1 see a1", "VARIABLE v1 \\ 7 CREATE a1 12 ALLOT \\ 5 ok")
+    s.t("see v2 save see a1", "VARIABLE v2 \\ 9 CREATE a1 12 ALLOT \\ 5 ok", extra=250)
     s.t("create a1x 12 allot", "ok", check=lambda v, rows: None             # as SEE prints it
         if v["DP"] == v["FDP"] + 12 else "CREATE a1x 12 ALLOT: DP")
     s.t("42 CONSTANT c1x", "ok", check=lambda v, rows: None
@@ -1128,9 +1306,9 @@ def sc_see_misc(b):
     # a word that a newer one hides is shown by its address; ICREATE and
     # MARKER words
     s.page()
-    s.t(": cube dup sq * ; : sq dup + ; see cube", "reDef sq : cube DUP &$%X * ; ok" % (b.syms["CTOP"] + 14),
-        extra=60, shown=": cube dup sq * ; : sq dup + ; see cube")
-    s.t("empty marker m1 icreate tb 1 , see m1 see tb", ": m1 MARKER : tb ICREATE ok", extra=60)
+    s.t(": cube dup sq * ; 5 constant sq see cube", "reDef sq : cube DUP &$%X * ; ok" % (b.syms["CTOP"] + 16),
+        extra=60, shown=": cube dup sq * ; 5 constant sq see cube")
+    s.t("empty marker m1 icreate tb 1 , see m1 see tb", "MARKER m1 ICREATE tb 1 H, 0 H, ok", extra=60)
     s.t("empty depth .", "0 ok")
     # a definition longer than the screen: SEE waits, a key goes on, Esc ends
     s.page()
@@ -1218,7 +1396,8 @@ ANS_NAMES = """
 """.split()
 OTHER_NAMES = """
  $" ?KEY AFT APP! ARSHIFT BEEP BIC BINARY BIS BIT C,FLUSH C,INIT C@SIGNED COLD CP CURSOR DP EMPTY
- END-CODE ENDIF FACTORY-RESET FAST FOR H! H, H@ H@SIGNED HI I! ICREATE IERASE NEXT NOT RESET RND
+ END-CODE ENDIF FACTORY-RESET FAST FOR H! H, H@ H@SIGNED HI I! ICREATE IERASE LIST NEXT NOT RESET
+ RND
  SAVE SCR SLOW U/MOD eForth
 """.split()
 # The names that this version took away (build/manual/removed-names.txt).
@@ -1231,7 +1410,7 @@ def kernel_names(b):
     img = open(os.path.join(b.dir, "forth.bin"), "rb").read()
     na, out = b.syms["KLAST"], []
     while na:
-        n = img[na] & 0x3F
+        n = img[na] & 0x1F
         out.append(img[na + 1:na + 1 + n].decode("latin-1"))
         na = img[na - 2] | img[na - 1] << 8
     return out
@@ -1274,7 +1453,7 @@ def sc_names(b, nostall=False):
     # end the line with an error)
     lines, line = [], ""
     for n in names:
-        if len(line) + 5 + len(n) > 78 or line.count("see") == 8:
+        if len(line) + 5 + len(n) > LINE_MAX - 2 or line.count("see") == 8:
             lines.append(line)
             line = ""
         line += " see " + n
@@ -1686,18 +1865,19 @@ def sc_recurse(b, nostall=False):
     # puts its 48 bytes below that, two of them while a tone is on, and
     # what does not fit into the return stack lands on the oldest numbers
     # of the data stack.  DZ waits at the deepest level, for interrupts.
+    s.deep = True
     s.t(": dz dup if 1- recurse else drop 3000 begin 1- dup", "", blind=True)
     s.t("0 = until drop then ;")
     s.page()
-    s.t("11 22 33 39 dz . . .", "33 22 11 ok", extra=250)       # 40 levels
-    s.t("11 22 33 3000 900 beep 29 dz . . .", "33 22 11 ok", extra=250)     # 30 levels, with a tone
+    s.t("11 22 33 33 dz . . .", "33 22 11 ok", extra=250)       # 34 levels
+    s.t("11 22 33 3000 900 beep 21 dz . . .", "33 22 11 ok", extra=250)     # 22 levels, with a tone
     s.now += 900
 
-    def deeper(v, rows):                            # 50 levels: the numbers are gone,
+    def deeper(v, rows):                            # 40 levels: the numbers are gone,
         t = squeeze("".join(rows))                  # and the Forth still answers
         if "332211" in t.rsplit("dz", 1)[-1] or not t.endswith("ok"):
-            return "50 levels deep: expected damage to the data stack, and ok"
-    s.t("11 22 33 49 dz . . .", None, check=deeper, extra=250)
+            return "40 levels deep: expected damage to the data stack, and ok"
+    s.t("11 22 33 39 dz . . .", None, check=deeper, extra=250)
     s.t("1 2 + .", "3 ok")
     s.final.append(flash_clean)
     return s
@@ -1878,14 +2058,26 @@ class Typed(Session):
         lines, long = fth_lines(source)
         if long:
             self.failures.append("%s has lines of more than 80 characters" % source)
-        inside = False
+        inside, made = False, None
         sy = build.syms
+
+        def defined(name):
+            """The newest word is name (an error in a colon definition
+            ends with an ok too, after its ";")."""
+            def fn(v, rows):
+                a, d = v["mem"]
+                na = v["LAST"] - a
+                if na < 0 or d[na + 1:na + 1 + (d[na] & 0x1F)].decode("latin-1") != name:
+                    return "the definition of %s failed" % name
+            return fn
+
         for line in lines:
             w = line.split()
+            made = None
             if w[0] == ":":
-                inside = True
+                inside, name = True, w[1]
             if inside and w[-1] == ";":
-                inside = False
+                inside, made = False, defined(name)
             if w == ["SAVE"]:
                 part = [0, 0, 0]
                 self.parts.append(part)
@@ -1905,7 +2097,8 @@ class Typed(Session):
                 self.look("before SAVE", before)
                 self.t(line, "ok", extra=1.6 * sy["RDICT_SIZE"], check=after)
             else:
-                self.t(line, "" if inside else "ok", blind=inside, extra=12 * len(w) + 2 * len(line))
+                self.t(line, "" if inside else "ok", blind=inside, extra=12 * len(w) + 2 * len(line),
+                       check=made)
 
     def summary(self, dp0):
         return "%s; in all %d bytes of flash, %d of data space" % (
@@ -2199,7 +2392,7 @@ class BlockModel:
 
 
 class Blocks(Session):
-    """examples/blocks.fth, typed in behind gamekit.fth and paddle.fth (all
+    """examples/blocks.fth, typed in behind gamekit.fth and trails.fth (all
     three are in flash together) and played by one and by two."""
 
     def __init__(self, build):
@@ -2207,7 +2400,7 @@ class Blocks(Session):
         b = build
         f = lambda n: os.path.join(b.out, n + ".flash")
         self.kit = Typed(b, "blocks-kit", "gamekit.fth")
-        self.pre = Typed(b, "blocks-pre", "paddle.fth", load=f("blocks-kit"))
+        self.pre = Typed(b, "blocks-pre", "trails.fth", load=f("blocks-kit"))
         self.typing = Typed(b, "blocks-typed", "blocks.fth", load=f("blocks-pre"))
         self.flash = f("blocks-typed")
 
@@ -2462,7 +2655,7 @@ class Blocks(Session):
         t = self.typing
         self.info.append("gamekit.fth: " + self.kit.summary(b.syms["DPP"]))
         self.info.append("blocks.fth: " + t.summary(self.pre.data))
-        self.info.append("  with gamekit.fth and paddle.fth saved before it: %d bytes of flash and %d of "
+        self.info.append("  with gamekit.fth and trails.fth saved before it: %d bytes of flash and %d of "
                          "data space taken, %d and %d free"
                          % (t.result_fcp - b.syms["CTOP"], t.data - b.syms["DPP"],
                             0x4000 - 8 - t.result_fcp, b.syms["VTOP"] - 36 - t.data))
@@ -2614,21 +2807,27 @@ SEE_LONGER = {}                                     # name: reason - words that 
 
 
 class Rows(Session):
-    """The four sources of ../examples typed in one after the other (they
-    must fit together), then SEE over every colon word of them: a word is
-    meant to be read on the screen and typed in again, so none may take
-    more than SEE_ROWS rows of the 31 columns."""
-    FILES = ["gamekit.fth", "paddle.fth", "blocks.fth", "trails.fth"]
+    """The four sources of ../examples typed in, in two groups that must
+    each fit into the flash together (all four do not), then SEE over
+    every colon word of them: a word is meant to be read on the screen and
+    typed in again, so none may take more than SEE_ROWS rows of the 31
+    columns."""
+    GROUPS = [["gamekit.fth", "blocks.fth", "trails.fth"], ["gamekit.fth", "paddle.fth"]]
+    FILES = ["gamekit.fth", "blocks.fth", "trails.fth", "paddle.fth"]
 
     def __init__(self, build):
         Session.__init__(self, build, "rows")
         b = build
-        self.typed, load = [], None
-        for name in self.FILES:
-            run = "rows-" + name.split(".")[0]
-            self.typed.append(Typed(b, run, name, load=load))
-            load = os.path.join(b.out, run + ".flash")
-        self.flash = load
+        self.typed, self.flash = [], {}
+        for g, group in enumerate(self.GROUPS):
+            load = None
+            for name in group:
+                run = "rows%d-%s" % (g, name.split(".")[0])
+                self.typed.append((g, name, Typed(b, run, name, load=load)))
+                load = os.path.join(b.out, run + ".flash")
+                self.flash[name] = load
+            for name in group:
+                self.flash[name] = load
 
     def take(self, x, what):
         self.failures += ["(%s) %s" % (what, f) for f in x.failures]
@@ -2639,13 +2838,19 @@ class Rows(Session):
 
     def run(self, extra_args=()):
         b = self.b
-        dp, fcp, sizes = b.syms["DPP"], b.syms["CTOP"], []
-        for name, t in zip(self.FILES, self.typed):
+        sizes, last = [[] for g in self.GROUPS], -1
+        for g, name, t in self.typed:
+            if g != last:
+                dp, fcp, last = b.syms["DPP"], b.syms["CTOP"], g
             t.run()
             if not self.take(t, "typing " + name):
                 return self
-            sizes.append("%s %d + %d" % (name.split(".")[0], t.result_fcp - fcp, t.data - dp))
+            sizes[g].append("%s %d + %d" % (name.split(".")[0], t.result_fcp - fcp, t.data - dp))
             dp, fcp = t.data, t.result_fcp
+            if name == self.GROUPS[g][-1]:
+                sizes[g] = "%s; in all %d + %d, %d and %d free" % (
+                    ", ".join(sizes[g]), fcp - b.syms["CTOP"], dp - b.syms["DPP"],
+                    0x4000 - 8 - fcp, b.syms["VTOP"] - b.syms["PAD_GAP"] - dp)
         words = [(name, w) for name in self.FILES for w in colon_words(name)]
         if len(set(w for name, w in words)) != len(words):
             self.failures.append("a name is used twice in the four files")
@@ -2666,13 +2871,15 @@ class Rows(Session):
                 if n > SEE_ROWS and w not in SEE_LONGER:
                     return "SEE %s takes %d rows, more than %d" % (w, n, SEE_ROWS)
             return fn
-        for k in range(0, len(words), 30):
-            s = Session(b, "rows-see%d" % (k // 30), load=self.flash)
-            for name, w in words[k:k + 30]:
-                s.t("page see " + w.lower(), None, extra=250, check=listed(name, w))
-            s.run()
-            if not self.take(s, "SEE"):
-                return self
+        for name in self.FILES:
+            ws = colon_words(name)
+            for k in range(0, len(ws), 30):
+                s = Session(b, "rows-see-%s%d" % (name.split(".")[0], k // 30), load=self.flash[name])
+                for w in ws[k:k + 30]:
+                    s.t("page see " + w.lower(), None, extra=250, check=listed(name, w))
+                s.run()
+                if not self.take(s, "SEE"):
+                    return self
         for name in self.FILES:
             ws = colon_words(name)
             top = max(seen[w] for w in ws)
@@ -2681,14 +2888,310 @@ class Rows(Session):
                                 sum(seen[w] == 3 for w in ws),
                                 "" if top <= 3 else ", %d more" % sum(seen[w] > 3 for w in ws),
                                 ", ".join("%s %d" % (w, seen[w]) for w in ws if seen[w] == top)))
-        self.info.append("all four saved together, bytes of flash + variable space: %s; in all %d + %d, "
-                         "%d and %d free" % (", ".join(sizes), fcp - b.syms["CTOP"], dp - b.syms["DPP"],
-                                             0x4000 - 8 - fcp, b.syms["VTOP"] - b.syms["PAD_GAP"] - dp))
+        for text in sizes:
+            self.info.append("saved together, bytes of flash + variable space: " + text)
         return self
 
 
 def sc_rows(b, nostall=False):
     return Rows(b) if b.cols == 31 else []
+
+
+LIST_WORDS = [                                      # typed, and as LIST shows it
+    ("marker m0", "MARKER m0"),
+    ("variable v1 5 v1 !", "VARIABLE v1 \\ 5"),
+    ("create buf 12 allot 7 buf !", "CREATE buf 12 ALLOT \\ 7"),
+    ("77 constant k1", "77 CONSTANT k1"),
+    ("icreate tb -31 h, 7 h, 1 h,", "ICREATE tb 65505 H, 7 H, 1 H,"),
+    ("code inc $0405 h, end-code", "CODE inc 1029 H, END-CODE"),
+    ("code bits $85a2 h, $4401 h, $c591 h, $0015f613 , $9432 h, $8185 h, $bfdd h, end-code",
+     "CODE bits 34210 H, 17409 H, 50577 H, 62995 H, 21 H, 37938 H, 33157 H, 49117 H, END-CODE"),
+    (": sq dup * ;", ": sq DUP * ;"),
+    (": t1 5 0 do i sq . loop ;", ": t1 5 0 DO I sq . LOOP ;"),
+]
+
+
+def listed(want, last="ok", values=True):
+    """Check for a screen that was cleared before LIST: it shows the texts
+    of want, each beginning on a new row, and then last.  values=False:
+    whatever the value is that follows a backslash."""
+    def strip(words):
+        if values:
+            return words
+        return [w for k, w in enumerate(words) if k == 0 or words[k - 1] != "\\"]
+
+    def fn(v, rows):
+        got = [r.split() for r in rows if r.strip()]
+        have = strip([w for r in got for w in r])
+        need = strip([w for t in want for w in t.split()]) + last.split()
+        if have != need:
+            return "LIST prints %r, expected %r" % (" ".join(have), " ".join(need))
+        for t in want:
+            if not any(r[:2] == t.split()[:2] for r in got):
+                return "LIST: %r does not begin on a new row" % t
+    return fn
+
+
+def sc_list(b, nostall=False):
+    """LIST: the words in RAM, the oldest first, each as SEE prints it and
+    on a row of its own; with a name: from that word on, saved or not;
+    what it prints can be typed in again and lists as the same; a long
+    listing stops when the screen is full, Esc ends it."""
+    s = Session(b, "list", nostall)
+    # (on the narrow screen all of them are more than a screen: without bits)
+    words = [w for w in LIST_WORDS if b.cols >= 31 or " bits " not in w[0]]
+    bits, eight = ("255 bits . ", "8 ") if b.cols >= 31 else ("", "")
+    shown = [w for _, w in words]
+    s.t("list", "ok")                               # nothing there
+    for src, _ in words:
+        s.t(src) if len(src) < LINE_MAX else (s.t(src[:src.index(" , ") + 2]), s.t(src[src.index(" , ") + 3:]))
+    s.t("page list", None, extra=900, check=listed(shown))
+    s.t("page list k1", None, extra=700, check=listed(shown[3:]))
+    s.t("save", "ok", extra=700)
+    s.t("page list", None, extra=100, check=listed([]))
+    s.t(": t2 t1 5 inc . ;")
+    s.t("page list", None, extra=300, check=listed([": t2 t1 5 inc . ;"]))
+    s.t("page list tb", None, extra=900, check=listed(shown[4:] + [": t2 t1 5 inc . ;"]))
+    s.t("page " + bits + "t2", eight + "0 1 4 9 16 6 ok", shown="")
+    s.t("list nosuch", "nosuch?")
+    # what LIST printed, typed in: the same words again
+    s.t("m0", "ok", extra=700)
+    s.page()
+    for w in shown:
+        for line in see_lines(w, 60):
+            s.t(line, None)
+    s.t("page list", None, extra=900, check=listed(shown, values=False))      # (the values were comments)
+    s.t("page " + bits + "t1 k1 . tb h@signed .", eight + "0 1 4 9 16 77 -31 ok", shown="")
+    # a listing longer than the screen: of the kernel's words, each a row
+    full = lambda v, rows: None if all(r.strip() == "kernel" for r in rows[1:b.rows - 1]) and \
+        not rows[b.rows - 1].strip() else "the listing did not stop at the end of the screen"
+    s.t("page list dup", None, extra=300, check=full)
+    s.keys("x")
+    s.look("a key", full, wait=300)
+    s.keys("\\e")
+    s.now += 60
+    s.t("page 1 2 + .", "3 ok", shown="")
+    s.final.append(flash_clean)
+    return s
+
+
+def sc_change(b, nostall=False):
+    """The call table: ": NAME ... ;" for a colon word of the user replaces
+    it for all its callers, in RAM and in flash, compiled before or after;
+    EMPTY and a marker bring back what was there, SAVE keeps the change
+    over a power cycle; inside its own definition the name is the version
+    before, RECURSE the new one; words of the kernel and words that are
+    not colon words are hidden as ever, not replaced."""
+    s = Session(b, "change", nostall)
+    sy = b.syms
+
+    def table(n):
+        """n slots in use, and the dictionary below them."""
+        def fn(v, rows):
+            if v["SLOT"] != sy["RMAP"] - 2 * n - 2:
+                return "%d slots in use, expected %d" % ((sy["RMAP"] - v["SLOT"]) // 2 - 1, n)
+            if v["CP"] > v["SLOT"]:
+                return "the dictionary is in the call table"
+        return fn
+
+    s.t(": step 1 . ; : run step step ; run", "1 1 ok", check=table(2))
+    s.t(": step 2 . ; run", "change step 2 2 ok", check=table(2))           # a caller in RAM
+    s.t("save run", "2 2 ok", extra=400)
+    s.t(": step 3 . ; run", "change step 3 3 ok")                           # a caller in flash
+    s.t(": step 4 . ; : step 5 . ; : step 6 . ; run", "change step change step change step 6 6 ok")
+    s.t(": twice step step ; twice ' step execute", "6 6 6 ok", check=table(3))   # compiled afterwards
+    s.t("empty run", "2 2 ok", check=table(2))                              # what was saved
+    s.t("twice", "twice?")
+    s.t(": step 7 . ; save run", "change step 7 7 ok", extra=400)
+    s.reset()
+    s.t("run", "7 7 ok", check=table(2))
+    # its own name in a definition: the version before
+    s.t(": step step 8 . ; run", "change step 7 8 7 8 ok")
+    s.t(": step step 9 . ; run", "change step 7 8 9 7 8 9 ok")
+    s.t("save", "ok", extra=400)
+    s.reset()
+    s.t("run", "7 8 9 7 8 9 ok", check=table(2))
+    s.page()
+    # RECURSE: the new one
+    s.t(": cnt ?dup if dup . 1- recurse then ; 3 cnt", "3 2 1 ok")
+    s.t(": cnt ?dup if dup 2* . 1- recurse then ; 3 cnt", "change cnt 6 4 2 ok", check=table(3))
+    # a marker takes the change away again, saved or not
+    s.t("empty marker m1")
+    s.t(": step 0 . ; run", "change step 0 0 ok")
+    s.t("save run", "0 0 ok", extra=400)
+    s.t(": step 1 . ; run", "change step 1 1 ok")
+    s.t("m1", "ok", extra=700)
+    s.t("run", "7 8 9 7 8 9 ok", check=table(2))
+    s.page()
+    # a word of the kernel is not replaced: the new one hides it, for
+    # what is compiled from now on
+    s.t(": negate 7 ;", "reDef negate ok")
+    s.t("1 negate . -5 abs .", "7 5 ok")
+    # nor is a word that is not a colon word, and a colon word is not
+    # replaced by one of another kind
+    s.t("variable step", "reDef step ok")
+    s.t("3 step ! run step @ .", "7 8 9 7 8 9 3 ok")
+    s.t(": step 1 . ; run step", "reDef step 7 8 9 7 8 9 1 ok")
+    s.t("5 constant run", "reDef run ok")
+    s.t("run .", "5 ok")
+    s.t("empty run", "7 8 9 7 8 9 ok", check=table(2))
+    s.page()
+    # an error in the new definition: the old one stays
+    s.t(": step 1 nosuch ;", "change step nosuch? ok")
+    s.t("run", "7 8 9 7 8 9 ok", check=table(2))
+    # LIST and SEE show a word that was replaced once, where it was first,
+    # as it is now; a call of the version before by its address
+    s.t("marker m2 : a1 1 ; : b1 a1 2 ; : a1 3 ;", "change a1 ok")
+    s.t("page list", None, extra=300, check=listed(["MARKER m2", ": a1 3 ;", ": b1 a1 2 ;"]))
+    s.t("save", "ok", extra=400)
+    s.t(": a1 4 ; : c1 b1 ;", "change a1 ok")
+    s.t("page list", None, extra=300, check=listed([": a1 4 ;", ": c1 b1 ;"]))
+    s.t("page list m2", None, extra=300, check=listed(["MARKER m2", ": a1 4 ;", ": b1 a1 2 ;", ": c1 b1 ;"]))
+    s.t("page see b1 see a1", ": b1 a1 2 ; : a1 4 ; ok", shown="", extra=200)
+    s.t("c1 . .", "2 4 ok")
+    s.t("m2", "ok", extra=700)
+    s.page()
+    # the turnkey word in a new version
+    s.t(": app .\" APP-ONE\" cr ; save ' app app!", "ok", extra=400)
+    s.t(": app .\" APP-TWO\" cr ; save", "change app ok", extra=400)
+    s.reset(boot=1500)
+    s.look("turnkey after reset", lambda v, rows: None
+           if rows[0].startswith("APP-TWO") and not any("APP-ONE" in r for r in rows)
+           else "the turnkey word did not run in its new version")
+    s.t("run", "7 8 9 7 8 9 ok", check=table(3))
+    s.final.append(flash_clean)
+    return s
+
+
+def sc_change_game(b, nostall=False):
+    """A saved game, changed the way a line of BASIC is: SEE a word of
+    examples/paddle.fth, type it in again with another number, play - the
+    ball is served from another row; EMPTY brings the old game back, SAVE
+    keeps the new one; NOPADDLE takes all of it away."""
+    if b.cols != 31:
+        return []                                   # the games are laid out for 31 columns
+    g = Game(b, "change-game", "paddle.fth")
+    s = g.play
+    s.pins = False
+    old = ": SERVE 15 BX ! 9 BY ! 0 DY ! 30 T ! ;"
+    new = ": SERVE 15 BX ! 4 BY ! 0 DY ! 30 T ! ;"
+
+    def served(row):
+        def fn(v, rows):
+            if cells_with(rows, 166) != [(15, row)]:
+                return "ball at %s, expected in row %d" % (cells_with(rows, 166), row)
+        return fn
+
+    def play(row, what):
+        s.keys("paddle\\r")
+        s.now += 500
+        s.look("PADDLE " + what, served(row))
+        s.keys("\\e")
+        s.now += 300
+        s.page()
+
+    s.t("list", "ok")                               # all of it is in flash
+    s.t("see serve", old + " ok", extra=100)
+    play(9, "as it was typed")
+    s.t(new, "change SERVE ok")
+    s.t("page list", None, extra=200, check=listed([new]))
+    s.t("page see start", ": START G 24 0 FILL COURT 1 DX ! SERVE .SC 166 BALL ; ok", shown="", extra=200)
+    play(4, "with the new SERVE")
+    s.t("empty")
+    play(9, "after EMPTY")
+    s.t(new, "change SERVE ok")
+    s.t("save", "ok", extra=400)
+    s.reset()
+    s.t("list", "ok")
+    play(4, "saved, after a power cycle")
+    s.t("see serve", new + " ok", extra=100)
+    s.t("nopaddle", "ok", extra=1500)
+    s.t("serve", "serve?")
+    s.t("' top drop 3 .", "3 ok")                   # gamekit is still there
+    s.final.append(flash_clean)
+    return g
+
+
+def sc_change_full(b, nostall=False):
+    """The call table and the dictionary meet: RAM full, and nothing is
+    damaged; with words in flash too, whose slots take room for good."""
+    s = Session(b, "change-full", nostall)
+    sy = b.syms
+    seen = {"n": 0}
+
+    def fill(first):
+        """Empty colon words (12 bytes and a slot each) until one does not
+        fit; the number of the last one that was tried."""
+        n = first
+        while n < first + 80:
+            line = " ".join(": a%02d ;" % k for k in range(n, n + 5))
+            if (n - first) % 20 == 0:
+                s.page()
+            s.t(line, None)
+            n += 5
+            room = sy["RMAP"] - sy["RDICT"] - 2 * n - 2 - 12 * (n - first)
+            if room < 14:
+                break
+        return n
+
+    def whole(v, rows):
+        if v["CP"] > v["SLOT"]:
+            return "the dictionary is in the call table"
+        if v["LAST"] != v["CONTEXT"]:
+            return "an unfinished word was left"
+
+    n = fill(0)
+    s.page()
+    s.t("7 a00 a%02d . depth ." % (n - 10), "7 0 ok", check=whole)
+    s.t("a%02d" % (n - 1), "a%02d?" % (n - 1), check=lambda v, rows: None
+        if 0 <= v["SLOT"] - v["CP"] < 14 else "RAM full with %d bytes left" % (v["SLOT"] - v["CP"]))
+    s.t(": a00 77 ;", "change a00 RAM full ok", check=whole)    # no room for a new version either
+    s.t("a00 depth .", "0 ok")
+    s.t("empty : a00 5 ; a00 .", "5 ok", check=lambda v, rows: None
+        if v["SLOT"] == sy["RMAP"] - 4 else "EMPTY did not free the slots")
+    s.t("empty")
+    # 30 words in flash: their slots stay
+    for k in range(0, 30, 5):
+        s.t(" ".join(": b%02d %d ;" % (j, j) for j in range(k, k + 5)))
+    s.t("save", "ok", extra=900, check=lambda v, rows: None
+        if v["SLOT"] == sy["RMAP"] - 62 else "30 saved words: the table is not 30 slots")
+    n = fill(30)
+    s.page()
+    s.t("b00 . b29 . a30 a%02d depth ." % (n - 10), "0 29 0 ok", check=whole)
+    s.t("a%02d" % (n - 1), "a%02d?" % (n - 1), check=lambda v, rows: None
+        if 0 <= v["SLOT"] - v["CP"] < 14 else "RAM full with %d bytes left" % (v["SLOT"] - v["CP"]))
+    s.t(": b29 99 ;", "change b29 RAM full ok", check=whole)
+    s.t("b29 . empty b29 . : b29 99 ; b29 .", "29 29 change b29 99 ok", check=whole)
+    s.final.append(flash_clean)
+    return s
+
+
+def sc_stacks(b, nostall=False):
+    """The heaviest things a user does at the prompt, for the stack marks
+    (the games are measured in their own runs): a full data stack shown
+    with .S in binary, a recursion of 16 levels that waits at the bottom
+    while a tone plays (two interrupts on top of each other), and SAVE,
+    a marker and its removal."""
+    out = []
+    s = Session(b, "stack-dot")
+    s.t("1 2 3 4 5 6 7 8 9 10 11 12 .s", "1 2 3 4 5 6 7 8 9 10 11 12 <sp ok")
+    s.t("2drop 2drop 2drop 2drop 2drop page 2 base ! .s decimal", "1 10 <sp ok", shown="")
+    s.t("page -1 2 base ! . decimal .s", "1" * 32 + " 1 2 <sp ok", shown="")
+    out.append(s)
+    s = Session(b, "stack-deep")
+    s.t(": dz dup if 1- recurse else drop 3000 begin 1- dup", "", blind=True)
+    s.t("0 = until drop then ;")
+    s.t("page 11 22 33 3000 900 beep 15 dz . . .", "33 22 11 ok", extra=250, shown="")
+    s.now += 900
+    out.append(s)
+    s = Session(b, "stack-save")
+    s.t("marker m1")
+    s.t(": a1 1 2 3 ; : a2 a1 a1 + + ; variable v1 save", extra=700)
+    s.t("page a2 + + + . see a2", "12 : a2 a1 a1 + + ; ok", extra=300, shown="")
+    s.t("page m1", extra=700, shown="")
+    s.final.append(flash_clean)
+    out.append(s)
+    return out
 
 
 def sc_arrows(b, nostall=False):
@@ -2740,7 +3243,13 @@ SCENARIOS = [
     ("recurse", sc_recurse, False, True),
     ("gfx", sc_gfx, False, True),
     ("beep", sc_beep, False, True),
+    ("list", sc_list, False, True),
+    ("cut-ops", sc_cut_ops, True, True),
+    ("change", sc_change, True, True),
+    ("change-full", sc_change_full, False, False),
+    ("change-game", sc_change_game, False, False),
     ("arrows", sc_arrows, False, True),
+    ("stacks", sc_stacks, False, True),
     ("paddle", sc_paddle, False, False),
     ("blocks", sc_blocks, False, False),
     ("trails", sc_trails, False, False),
@@ -2790,7 +3299,7 @@ def main():
     cuts = {}
     for s in sessions:
         r = s.result
-        if s.name.startswith("cut") and not s.failures:
+        if re.match(r"cut\d", s.name) and not s.failures:
             k = "cut" + ("-nostall" if s.nostall else "")
             c = cuts.setdefault(k, [0, 0, 0])
             c[0] += 1
@@ -2833,6 +3342,22 @@ def main():
     for k, c in sorted(cuts.items()):
         print("PASS  %-16s %d runs, SAVE cut at different moments: %d times it was already "
               "complete, else 1..5 page erases to clean up (%d in all)" % (k, c[0], c[2], c[1]))
+    marks = [m for m in STACK_MARKS if not m[3]]
+    if marks:
+        d = min(marks, key=lambda m: m[1])
+        r = min(marks, key=lambda m: m[2])
+        dsz, rsz = b.syms["SPP"] - b.syms["VTOP"], b.syms["RAM_end"] - b.syms["SPP"]
+        ok = d[1] >= STACK_MIN[0] and r[2] >= STACK_MIN[1]
+        print("%s  %-16s %d runs: data stack, most used %d of %d bytes (%s), %d never used; "
+              "return stack, most used %d of %d bytes (%s), %d never used%s" % (
+                  "PASS" if ok else "FAIL", "stack marks", len(marks), dsz - d[1], dsz, d[0], d[1],
+                  rsz - r[2], rsz, r[0], r[2],
+                  "" if ok else "; at least %d and %d bytes must stay unused" % STACK_MIN))
+        if a.v:
+            for m in sorted(marks, key=lambda m: m[1] + m[2])[:12]:
+                print("      %-18s data stack %3d used, return stack %3d used" % (m[0], dsz - m[1], rsz - m[2]))
+        if not ok:
+            rc = 1
     print("== %s ==" % ("all passed" if rc == 0 else "FAILED"))
     return rc
 

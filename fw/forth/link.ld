@@ -38,5 +38,5 @@ SECTIONS
     ASSERT((DRV_RAM_BASE & 0xFF) == 0, "DRV_RAM_BASE must be a multiple of 256")
     ASSERT(image_end == CTOP && (CTOP & 63) == 0,
            "the kernel must end on a flash page boundary")
-    ASSERT(CTOP <= 0x3400, "less than 3 KB of flash left for saved words")
+    ASSERT(CTOP <= 0x3800, "less than 2 KB of flash left for saved words")
 }

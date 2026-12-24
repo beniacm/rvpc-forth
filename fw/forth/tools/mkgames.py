@@ -7,7 +7,7 @@
 #                     [--emu PATH] [--nm PROG]
 #        --games  the games to put in, of paddle blocks trails, in this
 #                 order (default: blocks trails; gamekit always comes first)
-#        ("make games" calls it, "make games GAMES='paddle blocks trails'"
+#        ("make games" calls it, "make games GAMES='paddle trails'"
 #        for another choice; 31-column builds only)
 #
 # This Forth keeps no source text, so the image is made the way a user

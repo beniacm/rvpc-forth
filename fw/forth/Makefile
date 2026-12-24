@@ -11,8 +11,9 @@
 #   make bench                   the benchmark alone
 #   make games                   a second image with games of examples/
 #                                saved in it (not part of "make" or the tests)
-#   make games GAMES="paddle blocks trails"   ... with these games (default:
-#                                blocks trails; all three leave little room)
+#   make games GAMES="paddle trails"   ... with these games (default:
+#                                blocks trails; paddle and blocks do not
+#                                fit together)
 #   make clean
 #
 #   MODE = 31   31x18 characters, 56 Hz  (smallest flash with PIX=looped)

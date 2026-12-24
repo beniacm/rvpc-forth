@@ -74,7 +74,7 @@ ICREATE DT -31 H, -1 H, 31 H, 1 H,
   1+ ;
 \ Part 1 goes to flash.
 SAVE
-\ ---- part 2: rounds and the game ------------------------
+\ ---- part 2: the field ----------------------------------
 \ The field.  Clear the screen, hide the cursor, show the
 \ scores.
 : ARENA PAGE 0 CURSOR .SC
@@ -100,6 +100,9 @@ SAVE
 \ Wait for the time of a step; the next one is 1 ms
 \ shorter, down to 60 ms.
 : PACE T @ DUP MS 1- 60 MAX T ! ;
+\ Part 2 goes to flash.
+SAVE
+\ ---- part 3: rounds and the game ------------------------
 \ Steps until somebody has crashed: m says who (as ADV).
 \ m is -1 if Esc ended it.
 : RUN ( -- m ) BEGIN PACE STEER IF -1 EXIT THEN
@@ -123,5 +126,5 @@ SAVE
 : TRAILS G 24 0 FILL BEGIN ROUND TOP 4 > OR UNTIL
 \ Cursor on again, and the winner.
   DONE WINNER ;
-\ Part 2 goes to flash.
+\ Part 3 goes to flash.
 SAVE

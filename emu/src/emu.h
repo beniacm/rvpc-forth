@@ -182,6 +182,8 @@ void events_sync(void);                 /* same, but peripherals only */
 int  periph_take_reset_request(void);
 void cpu_flash_data_stall(void);
 extern int flash_nonerased_mode;        /* 0 = AND, 1 = refuse, 2 = fault */
+extern unsigned long flash_cut_at;      /* power cycle after this many flash operations */
+extern unsigned long flash_ops;         /* flash operations so far */
 void ev_set(int id, uint64_t when);
 void pfic_set_line(int irq, int level);
 void clock_changed(void);

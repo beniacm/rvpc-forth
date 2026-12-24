@@ -19,8 +19,10 @@ accept the picture, the timing constants are in `fw/term/rvpc.inc`.
 
 The graphics characters, `BEEP`, the cursor keys, the example games and the
 words described under "Words for games", "Machine code", "Recursion" and
-"Inner words by address" were added after that run. They have been tested
-in the simulator only, not yet on hardware.
+"Inner words by address" were added after that run, and so were `LIST`, the
+replacing of a word by typing it in again ("Changing a program") and the
+new way of taking flash back. They have been tested in the simulator only,
+not yet on hardware.
 
 ## What you get
 
@@ -29,12 +31,17 @@ in the simulator only, not yet on hardware.
   - `SAVE` appends all pending definitions to flash (no page erase).
   - `EMPTY` throws the pending definitions away.
   - `MARKER name` makes a word that forgets itself and everything saved
-    after it.
+    after it. (What is saved from a marker on begins a new 64-byte page of
+    the flash; up to 60 bytes are given up for that.)
   - `FACTORY-RESET` removes all saved words.
 - Saved words are found again after power-on. A `SAVE` interrupted by a
   power cut is cleaned up at the next start.
 - `SEE name` lists a word of your own as source that can be typed in again
   (the Forth keeps no source text). Of a kernel word it only says `kernel`.
+  `LIST` does the same for all words that are not saved yet, `LIST name`
+  for all words from `name` on.
+- **A colon word typed in again replaces the old one** for every word that
+  calls it, also for those in flash; see "Changing a program".
 - `DO ?DO LOOP +LOOP I J LEAVE UNLOOP`, `/ MOD /MOD`, `PAGE`, `AT-XY`, paged
   `WORDS`, in addition to what RV003eForth has (`FOR NEXT`, `BEGIN UNTIL`,
   `IF ELSE THEN`, 32-bit cells, ...).
@@ -49,15 +56,78 @@ in the simulator only, not yet on hardware.
 - Turnkey: `' word APP!` runs a saved word at power-on; Esc within the first
   second skips it.
 
-Default build (31 columns): 11,712 bytes of the 16,384 are used, 4,672 are
-free for saved words (3,200 with the unrolled pixel code; 4,416 and 3,712 in
-the 23-column builds). RAM dictionary for unsaved words: 512 bytes. The
-kernel has 170 words with a name; 130 of them are ANS Forth names. Some of
-those differ from the standard: `,` and `C,` compile into the dictionary,
+Default build (31 columns): 12,544 bytes of the 16,384 are used, 3,840 are
+free for saved words (2,368 with the unrolled pixel code; 3,584 and 2,944 in
+the 23-column builds). RAM dictionary for unsaved words: 576 bytes, less 2
+bytes for every colon word of your own, saved or not (768 in the 23-column
+builds). An input line holds 64 characters. The kernel has 171 words with a
+name; 130 of them are ANS Forth names. Some of those differ from the
+standard: `,` and `C,` compile into the dictionary,
 not at `HERE` (which belongs to the variable space, as `ALLOT` does);
 `<# # #S #>` work on one cell, not on a double number; `.` prints its blank
 in front of the number; `ACCEPT` leaves the address on the stack; `DUMP`
 takes only an address; `CREATE` has no `DOES>`.
+
+## Changing a program
+
+The Forth keeps no source text. But it can show every word of yours as text
+that can be typed in again, and a colon word that is typed in again takes
+the place of the old one. So a word is changed much as a line is in BASIC:
+
+1. `LIST` shows the words that are still in RAM, the oldest first.
+   `LIST name` shows all words from `name` to the newest one, saved or not:
+   `LIST NOPADDLE` is the whole of `paddle.fth`. When the screen is full
+   the listing waits; a key goes on, Esc ends it. `SEE name` shows one
+   word.
+2. Type the word in again, with the change: `: NAME ... ;`. The Forth
+   answers `change NAME`. From now on every word that calls `NAME` runs the
+   new one: words typed before or after, in RAM or in flash.
+3. Run the program and see.
+4. `SAVE` keeps the change, also over power-off. `EMPTY` or a reset goes
+   back to what was saved last. A `MARKER` word goes back further: it
+   removes everything after it, saved or not.
+
+With `gamekit.fth` and `paddle.fth` saved:
+
+    SEE SERVE
+    : SERVE 15 BX ! 9 BY ! 0 DY ! 30 T ! ;  ok
+    : SERVE 15 BX ! 4 BY ! 0 DY ! 30 T ! ; change SERVE ok
+    PADDLE             \ the ball now starts in row 4 (Esc ends the game)
+    LIST
+    : SERVE 15 BX ! 4 BY ! 0 DY ! 30 T ! ;  ok
+    SAVE               \ keep it; EMPTY instead brings the old game back
+
+What to know:
+
+- Only colon words are replaced, and only your own. A variable, a constant,
+  a table or a `CODE` word typed in again hides the old one from then on,
+  as in any Forth (`reDef NAME`); words compiled before keep the old one.
+  The same goes for a new word with the name of a kernel word.
+- Inside its own definition the name still means the version before:
+  `: STEP STEP 440 10 BEEP ;` is the old `STEP` with a tone added.
+  `RECURSE` calls the new one. `SEE` shows such a call of the old version
+  as `&$` and its address. For an unsaved word that is an address in RAM,
+  which `SAVE` changes: type such a line in again only before the `SAVE`.
+- If the new definition has an error, the old word stays. The rest of the
+  definition is then skipped up to its `;`, also when it goes on over more
+  lines, so nothing of it is run as commands.
+- The old version is not removed, it is only no longer called. Every
+  version that was typed in keeps its room: in RAM until `EMPTY`, and
+  `SAVE` writes all of them to flash, where they stay until a `MARKER` word
+  made before them, or `FACTORY-RESET`, takes them away with everything
+  after. `LIST` shows a replaced word once, where it first stood, in its
+  newest version; `WORDS` shows the name once for every version.
+- Every colon word of yours takes 2 bytes at the top of the RAM dictionary
+  for as long as it exists, in RAM or in flash (the call table: a call goes
+  through it). With `gamekit.fth` and `blocks.fth` saved (57 colon words)
+  460 of the 576 bytes are left for new words. `RAM full` says that a
+  definition did not fit; it is taken back, and nothing is lost.
+- A call through the table takes 13 CPU cycles more (48 instead of 35 for
+  an empty word, in the simulator). The games' inner words ran 3 to 8 %
+  slower in the simulator; the games pace themselves with `MS`, so they
+  play as before.
+- A turnkey word (`APP!`) that was replaced and saved starts in its new
+  version.
 
 ## Graphics characters
 
@@ -141,31 +211,36 @@ read on the board and typed in again.
 `BLOCKS` first shows the keys and asks for one or two players; one player
 alone may use either set of keys. Esc ends every game.
 
-In flash, `gamekit.fth` takes 400 bytes and 28 bytes of data space,
-`paddle.fth` 988 and 16, `blocks.fth` 2,304 and 16, `trails.fth` 780 and
-none. A flash without saved words has room for 4,664 bytes. All four files
-fit together, but then only 192 bytes of flash are left (and 60 of the 120
-bytes of data space); without `paddle.fth` 1,180 bytes are left, without
-`trails.fth` 972, without `blocks.fth` 2,496. `NOKIT`, `NOPADDLE`,
-`NOBLOCKS` and `NOTRAILS` remove the files again (they are `MARKER` words:
-each also removes what was typed in after it).
+In flash, `gamekit.fth` takes 420 bytes and 28 bytes of data space,
+`paddle.fth` 1,024 and 16, `blocks.fth` 2,400 and 16, `trails.fth` 816 and
+none. Each file begins with a `MARKER`, whose part of the flash starts on a
+new page of 64 bytes: that can cost up to 60 bytes more. A flash without
+saved words has room for 3,832 bytes. `gamekit.fth`, `blocks.fth` and
+`trails.fth` fit together (136 bytes of flash are left, and 68 of the
+112 bytes of data space); so do `gamekit.fth`, `paddle.fth` and
+`trails.fth`. `paddle.fth` and `blocks.fth` do not fit together any more.
+`NOKIT`, `NOPADDLE`, `NOBLOCKS` and `NOTRAILS` remove the files again (they
+are `MARKER` words: each also removes what was typed in after it).
 
 `make -C fw/forth games` makes `fw/forth/build/31-looped/forth-16k-games.bin`
 and `.elf`: the 16 KB image with `gamekit.fth`, `blocks.fth` and
 `trails.fth` already saved in it. `make -C fw/forth games GAMES="paddle
-blocks trails"` puts all three games in. The simulator types the files in
-for that; the kernel part is the same as in `forth-16k.bin`.
+trails"` puts other games in. The simulator types the files in for that;
+the kernel part is the same as in `forth-16k.bin`.
 
 ### Scratch memory for a program
 
 After `SAVE` the RAM dictionary is empty, and a running program may borrow
 it: `CP @` is its first free byte, and the kernel does not touch anything
-from there to its end (512 bytes from `$200003F4`; 704 from `$20000324` in
-the 23-column builds) unless something is compiled. Number output, `WORDS`,
-`SEE` and error messages leave it alone. Fetch `CP @` when the program
-starts rather than keeping an address: then words that are not saved yet
-are not overwritten. The contents are lost with the next definition (also
-with `."` or `$"` typed outside a definition, which compile).
+from there to the call table at its top unless something is compiled. The
+RAM dictionary is 576 bytes from `$200003E8` (768 from `$20000318` in the
+23-column builds); the call table takes 2 bytes for every colon word of
+yours and 2 more, so with 30 colon words saved 514 bytes are free. Number
+output, `WORDS`, `SEE`, `LIST` and error messages leave the area alone.
+Fetch `CP @` when the program starts rather than keeping an address: then
+words that are not saved yet are not overwritten. The contents are lost
+with the next definition (also with `."` or `$"` typed outside a
+definition, which compile), and with `EMPTY` and `SAVE`.
 
 ## Machine code
 
@@ -199,9 +274,11 @@ The registers:
 address: relative branches only, no absolute addresses of its own. To get
 opcodes from a cross-assembler, put the instructions in a file `t.s` and
 run `riscv64-linux-gnu-gcc -c -march=rv32ec_zicsr -mabi=ilp32e t.s -o t.o`
-and `riscv64-linux-gnu-objdump -d -M numeric t.o`. An input line holds 80
+and `riscv64-linux-gnu-objdump -d -M numeric t.o`. An input line holds 64
 characters; a `CODE` word may go on over several lines. `SEE` shows such a
-word as `CODE name` and its address.
+word as it can be typed in again: `CODE name`, the opcodes as numbers with
+`H,` (a 32-bit opcode as two of them), and `END-CODE`. A table made with
+`ICREATE` is shown the same way.
 
 ## Recursion
 
@@ -212,23 +289,24 @@ word as `CODE name` and its address.
 
 (The name itself still means the older word of that name, if there is one,
 until the definition is finished.) Nothing checks the depth. Each level
-takes 4 bytes of the 224-byte return stack, which also has to hold the
-interrupts' registers; what does not fit runs into the data stack. In the
-simulator a word typed at the prompt went 45 levels deep before the oldest
-numbers on the data stack were damaged, and 33 levels while a `BEEP` tone
-was on. Plan for 40 and 30, and for less inside `DO` loops.
+takes 4 bytes of the 192-byte return stack, which also has to hold the
+interrupts' registers; what does not fit runs into the data stack, which
+has 24 cells. In the simulator a word typed at the prompt went 35 levels
+deep, and 25 levels while a `BEEP` tone was on; at 39 and at 29 levels the
+oldest numbers on the data stack were damaged. Plan for 30 and 20, and for
+less inside `DO` loops.
 
 ## Inner words by address
 
 Many inner words of the kernel have no name in the dictionary, to save
 flash (`NUMBER?`, `TOKEN`, the run time parts of the compiler, ...). They
 can still be used by address: a number with `&` in front of it stands for
-the word at that address. Typed at the prompt, `5 &$1462 .` runs the word
-(`2+` in the default build as it is now; `5 $1462 EXECUTE .` does the
-same). Inside a definition, `: T &$1462 ;` compiles a call to it, in the
+the word at that address. Typed at the prompt, `5 &$1496 .` runs the word
+(`2+` in the default build as it is now; `5 $1496 EXECUTE .` does the
+same). Inside a definition, `: T &$1496 ;` compiles a call to it, in the
 two bytes any other word takes. `COMPILE, ( xt -- )` is there too, as in
 the standard: `[ ' DUP COMPILE, ]`. `SEE` shows a word without a name in
-the same form, `&$1462`, so its output can be typed in again.
+the same form, `&$1496`, so its output can be typed in again.
 
 The addresses are in `fw/forth/build/31-looped/helpers.txt` (one file for
 each of the four builds, written by the build). They change with every
@@ -250,7 +328,7 @@ toolchain: `make CROSS=riscv-none-elf-`.
     make -C fw/forth            # the Forth, default build
     make -C fw/forth all4       # 31/23 columns x looped/unrolled pixel code
     make -C fw/forth test       # runs the Forth in the simulator
-    make -C fw/forth games      # the image with the example games in it
+    make -C fw/forth games      # the image with two example games in it
 
 The outputs are in `fw/forth/build/31-looped/`:
 

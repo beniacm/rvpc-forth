@@ -47,8 +47,9 @@
 #     does that).  New words FAST SLOW PAGE AT-XY.  DUMP and WORDS are laid
 #     out for a 31 (or 23) column screen; WORDS pauses when the screen is
 #     full.  Backspace works across a wrapped line.  ACCEPT ends a line
-#     with Enter only: when the 80 character buffer is full, further keys
-#     are ignored (the stock word ended and executed the line by itself).
+#     with Enter only: when the buffer is full (64 characters now),
+#     further keys are ignored (the stock word ended and executed the line
+#     by itself).
 #   - RAM-first dictionary: every new definition is compiled into a RAM
 #     dictionary.  SAVE moves all pending definitions to flash as one block,
 #     EMPTY discards them.  Tokens with bit 15 set are references into RAM
@@ -62,11 +63,17 @@
 #     a header-only block instead of erasing a page, FACTORY-RESET erases
 #     only pages that are not blank.  An interrupted SAVE is cleaned up at
 #     the next start.  MARKER makes a word that forgets itself and
-#     everything saved after it.
+#     everything saved after it.  Flash is taken back in whole pages only:
+#     no page with a block that counts is ever erased, so a power failure
+#     during a cleanup or while a marker forgets cannot hurt the blocks
+#     before.  A "seal" gives up the rest of a page where that is needed
+#     (see "The dictionary in flash").
 #   - A definition that ends in an error is taken out of the dictionary
-#     again (QUIT).  Dictionary full, data space full and flash full are
-#     reported.  THEN/REPEAT/LOOP check that they patch inside the
-#     dictionary.
+#     again (QUIT), and the rest of a colon definition is then skipped, up
+#     to its ";" (or the next ":"), so that the lines of a definition that
+#     did not fit are not executed as commands.  Dictionary full, data
+#     space full and flash full are reported.  THEN/REPEAT/LOOP check that
+#     they patch inside the dictionary.
 #   - New: DO ?DO LOOP +LOOP J LEAVE UNLOOP, / MOD /MOD, MARKER, EMPTY, SAVE.
 #     Removed: IALLOT IWRITE (no direct compilation to flash any more),
 #     the unused [COMPILE].  ICREATE makes a table that lives in the
@@ -122,6 +129,15 @@
 #     call of the word itself as RECURSE.  The steps through the dictionary
 #     (>NAME, the size of a data word) and the choice of what to print next
 #     are machine code now.  Left out: AHEAD and .ID, which nothing used.
+#   - New: the call table.  Every colon word of the user is called through
+#     a slot in RAM, and ": NAME ... ;" for a NAME that is such a word
+#     replaces it for all its callers (" change NAME" instead of " reDef
+#     NAME"); see "The call table".  Names are limited to 31 characters
+#     for good: bit 5 of the length byte marks a word with a slot.
+#   - New: LIST, which prints all words still in RAM (or all from a given
+#     word on) the way SEE does, oldest first.  For that SEE shows tables
+#     of ICREATE and words in machine code as the cells to type in again
+#     (number H, ...), markers as MARKER name, variables as VARIABLE name.
 #   - The cursor keys give key codes (../term/kbd.S): up 201, left 202,
 #     down 203, right 204 - the letters I J K L with bit 7 set.  EMIT
 #     shows nothing for them.  ACCEPT no longer makes a blank of a key
@@ -259,6 +275,9 @@
 
 .equ COMPO,   0x40  # lexicon compile only bit
 .equ IMEDD,   0x80  # lexicon immediate bit
+.equ SLOTT,   0x20  # lexicon bit of a colon word that has a slot in the
+                    #   call table: a cell with the slot's token follows
+                    #   the name (so names have 5 bits of length)
 .equ NOFLAGS, 0x00  # lexicon symbol for 'no flags set'
 
 .equ BASEE,   10    # default radix,   only used in user vars
@@ -275,11 +294,11 @@
 # Everything follows from the end of the driver RAM (DRV_RAM_END in
 # rvpc.inc, which depends on the video mode) and from the sizes here.
 
-.equ USER_SIZE,   64    # user area: 16 cells
-.equ TIB_SIZE,    80    # terminal input buffer
-.equ RSTACK_SIZE, 224   # return stack: 2 interrupt frames (2 x 48) + 32 cells
-.equ DSTACK_SIZE, 112   # data stack: 28 cells
-.equ VAR_MIN,     156   # variable space, at least (PAD_GAP of it is scratch)
+.equ USER_SIZE,   68    # user area: 17 cells
+.equ TIB_SIZE,    64    # terminal input buffer
+.equ RSTACK_SIZE, 192   # return stack: 2 interrupt frames (2 x 48) + 24 cells
+.equ DSTACK_SIZE, 96    # data stack: 24 cells
+.equ VAR_MIN,     124   # variable space, at least (PAD_GAP of it is scratch)
 .equ PAD_GAP,     36    # kept free above HERE: TOKEN buffer, number output
 
 .equ UPP,   DRV_RAM_END                 # user area pointer,       used in "COLD"
@@ -321,6 +340,8 @@
 .equ U_FLAST,   UPP + 52    # flash: name address of the newest saved word
 .equ U_FDP,     UPP + 56    # DP as of the last SAVE
 .equ U_RND,     UPP + 60    # state of RND
+.equ U_SLOT,    UPP + 64    # the next free slot of the call table: the end
+                            #   of the room that the RAM dictionary has
 
 .equ C_COMMA_ACCU_ADDR, U_CACCU
 
@@ -771,11 +792,24 @@ NEXT_:
     # with bit 15 set is an address in RAM, stored as (address - RAM_end).
     # The halfword is loaded sign-extended, so that one branch tells the
     # two apart and one addition restores the RAM address.
+    # A RAM token that is odd is a call through the call table: it is
+    # (address of a slot - RAM_end + 1), and the slot, 16 bits in RAM,
+    # holds where the word is now, as a token of one of the two other
+    # kinds.  Every colon word that the user defines is called this way
+    # (see "The call table"); the words of the kernel are not.
     lh     aa, 0(ip)       # Load halfword signed
     c.addi ip, 2           # Increment ip by token size. 16 bit token = 2 bytes
-    bltz   aa, RAMTOK      # a word in the RAM dictionary
+    bltz   aa, RAMTOK      # a word in the RAM dictionary, or a slot
     c.jr   aa              # Jump to address in aa
 RAMTOK:
+    c.add  aa, rambase
+    andi   bb, aa, 1
+    beqz   bb, RAMTOK1
+    lh     aa, -1(aa)      # the slot
+    bltz   aa, RAMTOK2
+RAMTOK1:
+    c.jr   aa
+RAMTOK2:
     c.add  aa, rambase
     c.jr   aa
 
@@ -2214,13 +2248,9 @@ WORDD:
     # Return a code address given a name address.
     # Head NOFLAGS, "NAME>"
 NAMET:
-    lbu aa, 0(tos)     # get length of name string
-    addi tos, tos, 1
-  # and aa, aa, 0x1f   # mask compile-only and immediate bits # wost--2025-11-07
-    and aa, aa, 0x3f   # mask compile-only and immediate bits # wost++2025-11-07
-    add tos, tos, aa   # skip string
-    addi tos, tos, 1   # align tos to next even address
-    andi tos, tos, 0xfffffffe
+    mv   xx, tos
+    jal  dict_cfa      # (skips the name and, if there is one, the slot cell)
+    mv   tos, aa
     INEXT
 
 
@@ -2269,7 +2299,7 @@ FIND1:
     .byte t(DUP), t(QBRAN), t(FIND3)     # end of dictionary
     .byte t(OVER), t(CAT)
     .byte t(OVER), t(CAT)
-    .byte t(DOLIT), l(0x3f), t(ANDD)     # max chars in a name: 63
+    .byte t(DOLIT), l(0x1f), t(ANDD)     # max chars in a name: 31
     .byte t(EQUAL), t(QBRAN), t(FIND4)
     .byte t(SAMEQ)
     .byte t(QBRAN), t(FIND2)             # match
@@ -2379,7 +2409,7 @@ ACCP4:
     Head NOFLAGS, "QUERY"
 QUERY:
     INEST
-    .byte t(TIB), t(DOLIT), l(80), t(ACCEP), t(NTIB), t(STORE)
+    .byte t(TIB), t(DOLIT), l(TIB_SIZE), t(ACCEP), t(NTIB), t(STORE)
     .byte t(DROP), t(DOLIT), l(0), t(INN), t(STORE)
     .byte t(EXIT)
 
@@ -2495,17 +2525,45 @@ EVAL2:
 
 
     # abandon ( -- )
-    # Take an unfinished definition out of the RAM dictionary again:
-    # LAST is ahead of CONTEXT from the moment a header is built until
-    # OVERT links the finished word.
+    # Back to interpreting; and take an unfinished definition out of the
+    # RAM dictionary again: LAST is ahead of CONTEXT from the moment a
+    # header is built until OVERT links the finished word.  If the error
+    # came while compiling (":" sets that state before anything else), the
+    # rest of the definition's text must not be taken for commands (the
+    # lines of a definition that did not fit would be executed, with
+    # whatever is on the stack): it is skipped, up to its ";".  Then QUIT
+    # goes on with the line at hand instead of asking for a new one.
     # Head NOFLAGS, "ABANDON"
 ABANDON:
     INEST
+    .byte t(TEVAL), t(AT), t(LBRAC)
     .byte t(LAST), t(AT), t(CNTXT), t(AT), t(XORR), t(QBRAN), t(ABAN1)
     .byte t(LAST), t(AT), t(TWOM), t(CPSTO)     # back to its link field
     .byte t(CNTXT), t(AT), t(LAST), t(STORE)
 ABAN1:
+    .byte t(DOLIT), t(SCOMP), t(XORR), t(QBRAN), t(ABAN2)
     .byte t(EXIT)
+ABAN2:
+    .byte t(DOLIT), t(SKIPW), t(TEVAL), t(STORE)
+    .byte t(RFROM), t(TWOP), t(TOR), t(EXIT)    # (past the QUERY of QUIT)
+
+
+    # skip ( a -- )
+    # What 'EVAL does with a word while the rest of a broken colon
+    # definition is skipped: nothing, until the word is ";" (back to
+    # interpreting) or ":" (the same, and that definition starts).
+SKIPW:
+    INEST
+    .byte t(COUNT), t(ONEM), t(QBRAN), t(SKIPW2)
+SKIPW1:
+    .byte t(DROP), t(EXIT)
+SKIPW2:
+    .byte t(CAT), t(DOLIT), l(':'), t(SUBB)
+    .byte t(DUP), t(QBRAN), t(SKIPW3)
+    .byte t(ONEM), t(QBRAN), t(LBRAC+2)         # ";"
+    .byte t(EXIT)
+SKIPW3:
+    .byte t(DROP), t(LBRAC), t(BRAN), t(COLON+2)
 
 
     # QUIT ( -- )
@@ -2513,10 +2571,11 @@ ABAN1:
     Head NOFLAGS, "QUIT"
 QUIT:
     INEST
-    .byte t(RPSTO), t(LBRAC)   # start interpretation
+    .byte t(RPSTO)
     .byte t(ABANDON)           # an error inside a definition ends here
 QUIT1:
-    .byte t(QUERY), t(EVAL)    # get input
+    .byte t(QUERY)             # get input
+    .byte t(EVAL)
     .byte t(BRAN), t(QUIT1)    # continue till error
 
 ###
@@ -2681,7 +2740,7 @@ mapaddr:
     # out: xx = CP, and there is room for a cell there     clobbers: yy
 dict_room:
     lw   xx, RAMOFF(U_CP)(rambase)
-    addi yy, rambase, RAMOFF(RMAP)
+    lw   yy, RAMOFF(U_SLOT)(rambase)
     bgeu xx, yy, dict_full
     ret
 dict_full:
@@ -2777,7 +2836,7 @@ SCOMMA:
     add  aa, xx, tos
     addi aa, aa, 2
     andi aa, aa, -2             # CP afterwards
-    addi yy, rambase, RAMOFF(RMAP)
+    lw   yy, RAMOFF(U_SLOT)(rambase)
     bltu yy, aa, dict_full
     sw   aa, RAMOFF(U_CP)(rambase)
     sb   zero, -1(aa)           # the padding, if any
@@ -3179,6 +3238,11 @@ SNAME:
     .byte t(DUP), t(CAT)                   # ?null input
     .byte t(QBRAN), t(SNAM1)
     .byte t(UNIQU)                         # ?redefinition
+    .byte t(BRAN), t(SNAME2+2)
+
+    # ( na -- )  the same without the checks
+SNAME2:
+    INEST
     .byte t(LAST), t(AT), t(ACOMMA)        # save na for vocabulary link
     .byte t(CP), t(AT), t(LAST), t(STORE)
     .byte t(COUNT), t(SCOMMA)              # fill name field
@@ -3197,18 +3261,39 @@ SCOMP:
     INEST
     .byte t(NAMEQ), t(QDUP)                    # ?defined
     .byte t(QBRAN), t(SCOM2)
-    .byte t(HAT), t(DOLIT), l(IMEDD), t(ANDD)  # ?immediate
+    .byte t(DUP), t(HAT), t(DOLIT), l(IMEDD), t(ANDD)  # ?immediate
     .byte t(QBRAN), t(SCOM1)
-    .byte t(EXECU), t(EXIT)                    # its immediate, execute
+    .byte t(DROP), t(EXECU), t(EXIT)           # its immediate, execute
 SCOM1:
-    .byte t(ACOMMA), t(EXIT)                   # its not immediate, compile
+    .byte t(CCALL), t(EXIT)                    # its not immediate, compile
 SCOM2:
     .byte t(NUMBQ)                             # try to convert to number
     .byte t(QBRAN), t(SCOM3)
-    .byte t(AMPQ), t(SCOM1)                    # &number: compile it as a token
+    .byte t(AMPQ), t(SCOM4)                    # &number: compile it as a token
     .byte t(LITER), t(EXIT)                    # compile number as integer
 SCOM3:
     .byte t(ERROR)                             # error
+SCOM4:
+    .byte t(ACOMMA), t(EXIT)
+
+
+    # call, ( ca na -- )
+    # Compile a call of the word na.  A word with a slot is called through
+    # it - but not by the word that is taking this slot over: inside its
+    # own definition the name means the version before, which is called
+    # at its address like any word without a slot.
+CCALL:
+    lbu  aa, 0(tos)
+    pops
+    andi aa, aa, SLOTT
+    beqz aa, ACOMMA
+    lh   bb, -2(tos)            # the token of its slot
+    lw   xx, RAMOFF(U_LAST)(rambase)
+    jal  dict_cfa
+    lh   cc, -2(aa)             # that of the word being defined
+    beq  cc, bb, ACOMMA
+    mv   tos, bb
+    j    HCOMMA
 
 
     # OVERT ( -- )
@@ -3225,7 +3310,9 @@ OVERT:
     Head IMEDD+COMPO, ";"
 SEMIS:
     INEST
-    .byte t(COMPI), t(EXIT), t(LBRAC), t(OVERT)
+    .byte t(LBRAC)                        # (first: if the EXIT does not fit,
+    .byte t(COMPI), t(EXIT), t(OVERT)     #   ABANDON has no text to skip)
+    .byte t(REBUILD)                      # its slot now leads to this word
     .byte t(EXIT)
 
 
@@ -3251,12 +3338,142 @@ RBRAC:
     # : ( -- ; <string> )
     # Start a new colon definition using next word as its name.
     Head NOFLAGS, ":"
+    # If the name is that of a colon word of the user, the new word takes
+    # over its slot in the call table: from its ";" on, every word that
+    # calls the old one calls the new one (see "The call table").
 COLON:
      INEST
-    .byte t(TOKEN), t(SNAME)
+    .byte t(RBRAC)                        # (first: see ABANDON)
+    .byte t(TOKEN), t(DUP), t(NAMEQ), t(CSLOT)  # ( na token f )
+    .byte t(QBRAN), t(COLON1)
+    .byte t(DOTQP)
+    .byte 8
+    .ascii " change "                     # (not "reDef": it replaces)
+    .byte 0
+    .byte t(OVER), t(COUNT), t(TYPEE)
+    .byte t(SWAP), t(SNAME2), t(BRAN), t(COLON2)
+COLON1:
+    .byte t(SWAP), t(SNAME)
+COLON2:
+    .byte t(SLOTC)
     .byte t(DOLIT), l(0x9202), t(HCOMMA)  # opcode of c.jalr x4 (call INEST)
-    .byte t(RBRAC)
     .byte t(EXIT)
+
+    # ( na ca na' | na na 0 -- na token f )
+    # The slot for a new colon word with the name na: that of the colon
+    # word that has the name now (f true), else the next free one.
+CSLOT:
+    lw   aa, 0(stack)
+    beqz tos, CSLOT1
+    lbu  bb, 0(tos)
+    andi bb, bb, SLOTT
+    li   tos, -1
+    lh   aa, -2(aa)
+    bnez bb, CSLOT2
+CSLOT1:
+    lw   aa, RAMOFF(U_SLOT)(rambase)
+    sub  aa, aa, rambase
+    addi aa, aa, 1
+    li   tos, 0
+CSLOT2:
+    sw   aa, 0(stack)
+    INEXT
+
+    # ( token -- )
+    # Mark the word that is being built as one with a slot, and compile
+    # the cell with the slot's token behind its name.
+SLOTC:
+    lw   xx, RAMOFF(U_LAST)(rambase)
+    lbu  aa, 0(xx)
+    ori  aa, aa, SLOTT
+    sb   aa, 0(xx)
+    j    HCOMMA
+
+
+###
+###  The call table
+###
+#
+#  Every colon word that the user defines has a slot: 16 bits of RAM that
+#  hold where the word is, as a token.  The slots are at the top of the
+#  room of the RAM dictionary and grow down from RMAP, towards the
+#  dictionary; U_SLOT is the next free one, and the dictionary ends there
+#  (dict_room).  A call of such a word is compiled as the token of its
+#  slot (CCALL, NEXT_), and that token is also kept behind the word's name
+#  (SLOTT), in RAM and in flash.
+#
+#  ": NAME ... ;" for a NAME that is a colon word of the user gives the new
+#  word the old one's slot.  The table is made anew from the dictionary
+#  (REBUILD: newest word first, the first one found for a slot gets it)
+#  at the end of every colon definition, by EMPTY, and with that after
+#  SAVE, at start and when a marker is removed.  So a word that was
+#  replaced is replaced for all its callers, in RAM and in flash, compiled
+#  before or after; EMPTY brings back what was saved, SAVE makes the
+#  change last.  The old word stays where it is, unused.
+#
+#  ' gives the address of the word as it is now, EXECUTE runs that one.
+#  A word of the kernel has no slot: a new word with its name is found
+#  instead of it from then on, as in any Forth ("reDef").
+
+
+    # rebuild ( -- )
+    # Set up the call table from the dictionary.
+REBUILD:
+    lw   xx, RAMOFF(U_CP)(rambase)      # all that is not dictionary: zero
+    addi yy, rambase, RAMOFF(RMAP)
+REBU1:
+    bgeu xx, yy, REBU2
+    sh   zero, 0(xx)
+    addi xx, xx, 2
+    j    REBU1
+REBU2:                                  # yy = the lowest slot so far
+    lw   xx, RAMOFF(U_CONTEXT)(rambase)
+    la   cc, CTOP
+REBU3:
+    bltu xx, cc, REBU7                  # the words of the kernel: done
+    lbu  aa, 0(xx)
+    andi aa, aa, SLOTT
+    beqz aa, REBU6
+    jal  dict_cfa
+    lh   bb, -2(aa)
+    add  bb, bb, rambase                # its slot, + 1
+    lh   t1, -1(bb)
+    bnez t1, REBU5                      # a newer word has it
+    srli t1, aa, 29
+    beqz t1, REBU4
+    sub  aa, aa, rambase                # (a word in RAM)
+REBU4:
+    sh   aa, -1(bb)
+REBU5:
+    addi bb, bb, -1
+    bgeu bb, yy, REBU6
+    mv   yy, bb
+REBU6:
+    jal  dict_next
+    j    REBU3
+REBU7:
+    addi yy, yy, -2
+    sw   yy, RAMOFF(U_SLOT)(rambase)
+    INEXT
+
+
+    # current ( ca na | ca 0 -- ca' )
+    # The word that is called now where the word ca, with the name na, was
+    # compiled: the one that has its slot, or ca itself.
+CURRENT:
+    mv   xx, tos
+    pops
+    beqz xx, CURR1
+    lbu  bb, 0(xx)
+    andi bb, bb, SLOTT
+    beqz bb, CURR1
+    lh   aa, -2(tos)
+    add  aa, aa, rambase
+    lh   tos, -1(aa)
+    bgez tos, CURR1
+    add  tos, tos, rambase
+CURR1:
+    INEXT
 
 
 ###
@@ -3445,9 +3662,12 @@ dict_next:
     add  xx, xx, rambase
 dict_cfa:
     lbu  aa, 0(xx)
-    andi aa, aa, 0x3f
-    add  aa, aa, xx
-    addi aa, aa, 2
+    andi aa, aa, 0x3f           # length, + SLOTT
+    addi aa, aa, -SLOTT
+    bgez aa, 1f                 # a word with a slot: one cell more
+    addi aa, aa, SLOTT - 2
+1:  add  aa, aa, xx
+    addi aa, aa, 4
     andi aa, aa, -2
     ret
 
@@ -3457,7 +3677,7 @@ dict_cfa:
     # (.ID was this and TYPE.  It is left out: nothing used it any more.)
 NCOUNT:
     INEST
-    .byte t(COUNT), t(DOLIT), l(0x3F), t(ANDD)
+    .byte t(COUNT), t(DOLIT), l(0x1F), t(ANDD)
     .byte t(EXIT)
 
 
@@ -3523,12 +3743,17 @@ WORS2:
 #
 #    : NAME word word ... ;
 #    123 CONSTANT NAME
-#    CREATE NAME 4 ALLOT \ 7     a word of VARIABLE or CREATE: its size (the
-#                                distance to the next such word, or to
-#                                HERE) and, as a comment, its first cell
-#    CODE NAME \ 3854            machine code at that address (not to type)
-#    : NAME ICREATE              a word of ICREATE or MARKER (not to type)
+#    VARIABLE NAME \ 7           a variable and, as a comment, its value
+#    CREATE NAME 12 ALLOT \ 7    a word of CREATE: its size (the distance
+#                                to the next word in the variable space,
+#                                or to HERE), and its first cell
+#    ICREATE NAME 1 H, 2 H,      a table of ICREATE: its 16-bit cells
+#    CODE NAME 1234 H, END-CODE  machine code: its 16-bit cells
+#    MARKER NAME                 a marker
 #    kernel                      a word of the kernel: those are not listed
+#
+#  LIST does this for all words that are not saved yet, or for all from a
+#  given word on.
 #
 #  Numbers are in the current BASE.  Lines break between words; when the
 #  screen is full the listing waits for a key (Esc ends it).
@@ -3561,29 +3786,29 @@ WORS2:
 #  compiled.
 
 
-    # ( -- )  the words that SEE knows: kinds 1..21
+    # ( -- )  the words that SEE knows: kinds 1..19
 see_tab:
     .byte t(DOLITU), t(DOLIT), t(DOLIT32)       #  1..3   + a number
     .byte t(DOTQP), t(STRQP), t(ABORQ)          #  4..6   + a string
     .byte t(QBRAN), t(BRAN), t(QBRANW)          #  7..13  + an address: the
     .byte t(BRANE), t(BRANR), t(BRANA), t(DONXT)        # branches of IF etc.
     .byte t(DOLOOP), t(DOPLOOP), t(DODO), t(DOQDO)      # 14..17  + an address
-    .byte t(TORF), t(EXIT), t(DOVAR), t(DOMARK)         # 18..21
+    .byte t(TORF), t(EXIT)                              # 18..19
 see_tab_end:
 
-    # what SEE prints for them: kind 4 and up, then number 22 and up
-.equ K_UNTIL, 22        # ?BRANCH back: kind + 15
-.equ K_AGAIN, 23        # BRANCH back:  kind + 15
-.equ K_THEN,  24
-.equ K_BEGIN, 25
-.equ K_EXIT,  26
-.equ K_RECUR, 27
+    # what SEE prints for them: kind 4 and up, then number 20 and up
+.equ K_UNTIL, 20        # ?BRANCH back: kind + 13
+.equ K_AGAIN, 21        # BRANCH back:  kind + 13
+.equ K_THEN,  22
+.equ K_BEGIN, 23
+.equ K_EXIT,  24
+.equ K_RECUR, 25
 see_kw_tab:
     .byte t(DOTQ), t(STRQ), t(ABRTQ)
     .byte t(IFF), t(IFF), t(WHILE)             # (8 forward has no word)
     .byte t(ELSEE), t(REPEA), t(AFT), t(NEXT)
     .byte t(LOOP), t(PLOOP), t(DO), t(QDO)
-    .byte t(FOR), t(SEMIS), t(ICREAT), t(MARKER)
+    .byte t(FOR), t(SEMIS)
     .byte t(UNTIL), t(AGAIN), t(THENN), t(BEGIN), t(EXIT), t(RECUR)
 
     # Take the word at yy apart.                        (returns to t1)
@@ -3594,13 +3819,18 @@ see_step:
     lh   cc, 0(yy)
     addi yy, yy, 2
     la   xx, see_tab_end
-    li   aa, 21
+    li   aa, 19
 1:  addi xx, xx, -2
     lh   bb, 0(xx)
     beq  bb, cc, 2f
     addi aa, aa, -1
     bnez aa, 1b
 2:  bgez cc, 3f
+    add  cc, cc, rambase
+    andi xx, cc, 1
+    beqz xx, 3f
+    lh   cc, -1(cc)             # a call through a slot: the word it has
+    bgez cc, 3f
     add  cc, cc, rambase
 3:  addi xx, aa, -1
     sltiu xx, xx, 17
@@ -3727,9 +3957,9 @@ SEE1:
     j    see_kw1
 4:  addi xx, aa, -9
     bgez xx, 5f
-    addi aa, aa, 15
+    addi aa, aa, 13
     bltu bb, yy, see_kw         # ?BRANCH, BRANCH back: UNTIL, AGAIN
-    addi aa, aa, -15
+    addi aa, aa, -13
     j    see_kw                 # ?BRANCH forward: IF
 5:  addi xx, aa, -10
     sltiu xx, xx, 2
@@ -3737,12 +3967,8 @@ SEE1:
     addi xx, aa, -12
     beqz xx, 6f                 # AFT
     addi xx, aa, -18
-    bnez xx, 0f                 # FOR
+    bnez xx, see_kw             # FOR
 6:  addi tos, tos, 256          # they do the BEGIN that follows
-0:  addi xx, aa, -20
-    sltiu xx, xx, 2
-    beqz xx, see_kw
-    sw   zero, 4(sp)            # ICREATE, MARKER: that is all
     j    see_kw
 8:  lw   t1, 8(sp)              # the word itself: RECURSE
     addi t1, t1, -2
@@ -3836,12 +4062,72 @@ VSIZE:
 4:  sub  tos, yy, tos
     INEXT
 
+    # Steps for LIST and for the dumps of SEE              (return to t1)
+    #   in:  bb = a name address
+    #   out: yy = the name address of the word made after it, 0 if it is
+    #        the newest                                 clobbers: aa xx ra
+dict_newer:
+    lw   xx, RAMOFF(U_CONTEXT)(rambase)
+    li   yy, 0
+1:  beq  xx, bb, 2f
+    beqz xx, 2f
+    mv   yy, xx
+    jal  dict_next
+    j    1b
+2:  jr   t1
+
+    # newer ( na -- na' | 0 )
+    # The word made after the word na; 0 if na is the newest.
+NEWER:
+    mv   bb, tos
+    jal  t1, dict_newer
+    mv   tos, yy
+    INEXT
+
+    # wend ( na -- a )
+    # Where the word na ends: where the next word begins (its link field),
+    # or at CP; and for a word in flash, at the end of its block if that
+    # comes first.  (If the next word is a table of ICREATE with a cell in
+    # front of its header, for the alignment, that cell counts as part of
+    # this word.)
+WEND:
+    mv   bb, tos
+    jal  t1, dict_newer
+    lw   tos, RAMOFF(U_CP)(rambase)
+    beqz yy, 1f
+    addi tos, yy, -2
+1:  srli aa, bb, 29
+    bnez aa, 3f                 # a word in RAM
+    la   xx, CTOP
+2:  jal  blk_next               # the end of this block:
+    mv   xx, yy
+    bgeu bb, yy, 2b             #   the word is behind it
+    bgeu yy, tos, 3f
+    mv   tos, yy
+3:  INEXT
+
+    # dumph ( a a' -- )
+    # Print the 16-bit cells from a to a' as  number H,  each.
+DUMPH:
+    INEST
+DUMPH1:
+    .byte t(DDUP), t(ULESS), t(QBRAN), t(DUMPH2)
+    .byte t(OVER), t(HAT), t(WNUM), t(DOLIT), t(HCOMMA), t(PNAME)
+    .byte t(SWAP), t(TWOP), t(SWAP), t(BRAN), t(DUMPH1)
+DUMPH2:
+    .byte t(DDROP), t(EXIT)
+
     # SEE ( -- ; <name> )
     # Decompile a word.
     Head NOFLAGS, "SEE"
 SEE:
     INEST
-    .byte t(TICK), t(NL0)
+    .byte t(TICK), t(NL0), t(BRAN), t(SEEB+2)
+
+    # (see) ( ca -- )
+    # SEE for the word at ca, from where the cursor is.
+SEEB:
+    INEST
     .byte t(DUP), t(DOLIT), t(KEND), t(ULESS), t(QBRAN), t(SEE0)
     .byte t(DROP), t(DOTQP)                     # a word of the kernel
     .byte 6
@@ -3853,30 +4139,107 @@ SEE0:
     .byte t(DUP), t(HAT), t(DOLITU), l(0x9202), t(SUBB)
     .byte t(QDUP), t(QBRAN), t(SEE4)            # c.jalr x4
     .byte t(DOLIT), l(0x9282 - 0x9202), t(XORR), t(QBRAN), t(SEE2)
-    .byte t(DOLIT), t(CODE), t(PNAME)           # machine code
-    .byte t(RAT), t(WID)
-    .byte t(BRAN), t(SEE3)
+    .byte t(DOLIT), t(CODE), t(PNAME)           # machine code: all but the
+    .byte t(RAT), t(WID)                        # last cell, which END-CODE made
+    .byte t(RFROM), t(WEND), t(TWOM), t(DUMPH)
+    .byte t(DOLIT), t(ENDCODE), t(PNAME)
+    .byte t(EXIT)
 SEE2:                                           # c.jalr x5 and a value
     .byte t(EXECU)
     .byte t(DUP), t(DOLIT32), ll(DPP), t(SUBB), t(DOLIT), l(VAR_SIZE), t(ULESS)
     .byte t(QBRAN), t(SEE5)
-    .byte t(DOLIT), t(CREAT), t(PNAME), t(RAT), t(WID)      # in the variable space
-    .byte t(DUP), t(VSIZE), t(WNUM), t(DOLIT), t(ALLOT), t(PNAME), t(AT)
+    .byte t(DUP), t(VSIZE)                      # in the variable space
+    .byte t(DUP), t(DOLIT), l(4), t(XORR), t(QBRAN), t(SEE3)
+    .byte t(DOLIT), t(CREAT), t(PNAME), t(RAT), t(WID)
+    .byte t(WNUM), t(DOLIT), t(ALLOT), t(PNAME), t(BRAN), t(SEE3A)
 SEE3:
+    .byte t(DROP), t(DOLIT), t(VARIA), t(PNAME), t(RAT), t(WID)
+SEE3A:
     .byte t(DOTQP)
     .byte 2
     .ascii "\\ "
     .byte 0
-    .byte t(WNUM)
+    .byte t(AT), t(WNUM)
     .byte t(RFROM), t(DROP)
     .byte t(EXIT)
 SEE5:
     .byte t(WNUM), t(DOLIT), t(CONST), t(PNAME), t(RFROM), t(WID)
     .byte t(EXIT)
 SEE4:                                           # a colon list
+    .byte t(DUP), t(TWOP), t(HAT)               # what it begins with
+    .byte t(DUP), t(DOLIT), t(DOMARK), t(XORR), t(QBRAN), t(SEE6)
+    .byte t(DOLIT), t(DOVAR), t(XORR), t(QBRAN), t(SEE7)
     .byte t(DOLIT), t(COLON), t(PNAME), t(RAT), t(WID)
     .byte t(TWOP), t(DUP), t(TOR), t(TOR), t(DOLIT), l(-512), t(TOR)
     .byte t(SEE1)                               # (does not come back)
+SEE6:                                           # a marker
+    .byte t(DDROP), t(DOLIT), t(MARKER), t(PNAME), t(RFROM), t(WID)
+    .byte t(EXIT)
+SEE7:                                           # a table of ICREATE: its cells
+    .byte t(DOLIT), t(ICREAT), t(PNAME), t(RAT), t(WID)
+    .byte t(DOLIT), l(4), t(PLUS), t(RFROM), t(WEND), t(DUMPH)
+    .byte t(EXIT)
+
+
+    # LIST ( -- ; [<name>] )
+    # List the words that are still in RAM, the oldest first, each as SEE
+    # prints it: what is shown can be typed in again.  With a name: list
+    # from that word (a marker, for example) to the newest, saved or not.
+    # The listing stops when the screen is full, as that of WORDS does.
+    Head NOFLAGS, "LIST"
+LIST:
+    INEST
+    .byte t(TOKEN), t(DUP), t(CAT), t(QBRAN), t(LIST1)
+    .byte t(NAMEQ), t(QDUP), t(QBRAN), t(LIST5)
+    .byte t(SWAP), t(DROP), t(TWOM), t(AAT)     # the word before it
+    .byte t(BRAN), t(LIST2)
+LIST1:
+    .byte t(DROP), t(FLAST), t(AT)              # the newest saved word
+LIST2:
+    .byte t(DOLIT), l(0), t(TEMP), t(STORE)     # (the lines, for NL)
+    .byte t(DUP)                                # ( first-1 na )
+LIST3:
+    .byte t(NEWER), t(QDUP), t(QBRAN), t(LIST4)
+    .byte t(LISTQ), t(QDUP), t(QBRAN), t(LIST3)
+    .byte t(NL), t(SEEB)
+    .byte t(BRAN), t(LIST3)
+LIST4:
+    .byte t(DROP), t(EXIT)
+LIST5:
+    .byte t(ERROR)
+
+    # ( first-1 na -- first-1 na ca | first-1 na 0 )
+    # What LIST shows for the word na: the word itself; for a word with a
+    # slot the word that has the slot now - and nothing (0) if a word
+    # further back in the listing has shown it already.
+LISTQ:
+    pushs
+    mv   xx, tos
+    jal  dict_cfa
+    mv   tos, aa
+    lbu  bb, 0(xx)
+    andi bb, bb, SLOTT
+    beqz bb, LISTQ4
+    lh   cc, -2(aa)                     # the token of its slot
+    lw   yy, 4(stack)
+LISTQ1:
+    jal  dict_next                      # the words before it, to the first
+    beq  xx, yy, LISTQ3
+    beqz xx, LISTQ3
+    lbu  bb, 0(xx)
+    andi bb, bb, SLOTT
+    beqz bb, LISTQ1
+    lh   bb, -2(aa)
+    bne  bb, cc, LISTQ1
+    li   tos, 0
+    INEXT
+LISTQ3:
+    add  cc, cc, rambase
+    lh   tos, -1(cc)
+    bgez tos, LISTQ4
+    add  tos, tos, rambase
+LISTQ4:
+    INEXT
 
 
 ###
@@ -3916,9 +4279,20 @@ HI_MESSAGE2:
 #  "next" is written last: a block counts when it is there.  It is a
 #  multiple of 4, as is the start of the RAM dictionary, so words keep
 #  their alignment when they move.  COLD walks the chain (FSCAN); the last
-#  block has everything it needs to know.  If a SAVE was cut short by a
-#  reset or a power failure, flash behind the last block is not blank;
-#  COLD then cleans up (TRIM), which costs page erases.
+#  block has everything it needs to know.
+#
+#  A page that holds a block that counts is never erased: flash is taken
+#  back in whole pages only, and nothing has to be kept in RAM meanwhile
+#  (a power failure at any moment leaves all blocks before as they were).
+#  For that there is the seal: a cell 0 where the "next" of a block would
+#  be.  It says that the rest of this page is not used and that the chain
+#  goes on at the next page.
+#   - MARKER seals, unless the flash is used up to a page boundary: its
+#     block then begins a page, and forgetting it is erasing pages.
+#   - If a SAVE was cut short by a reset or a power failure, flash behind
+#     the last block is not blank.  COLD then cleans up (TRIM): it erases
+#     the pages behind the one where the last block ends and, if that one
+#     has something of the cut SAVE too, seals it.
 
 
     # fscan ( -- )
@@ -3930,17 +4304,20 @@ FSCAN:
     addi bb, rambase, RAMOFF(DPP)
     la   cc, HI
 FSCAN1:
-    lhu  yy, 0(xx)                      # the next block:
+    jal  blk_next                       # the next block:
     bgeu xx, yy, FSCAN2                 #   must be further up,
     li   t1, Flash_end
     bltu t1, yy, FSCAN2                 #   inside the flash (0xFFFF is not),
     andi t1, yy, 3
     bnez t1, FSCAN2                     #   and aligned
+    lhu  t1, 0(xx)
+    beqz t1, FSCAN3                     # a seal: nothing else is in it
     lhu  aa, 2(xx)
     lhu  bb, 4(xx)
     add  bb, bb, rambase
     addi bb, bb, RAM_start - RAM_end
     lhu  cc, 6(xx)
+FSCAN3:
     mv   xx, yy
     j    FSCAN1
 FSCAN2:
@@ -3950,33 +4327,50 @@ FSCAN2:
     sw   cc, RAMOFF(U_BOOT)(rambase)
     INEXT
 
+    # A step along the chain.                           (return to ra)
+    # in: xx = a block;  out: yy = the block behind it: its "next", or
+    # for a seal the next page
+blk_next:
+    lhu  yy, 0(xx)
+    bnez yy, 1f
+    ori  yy, xx, 63
+    addi yy, yy, 1
+1:  ret
+
+    # ( a -- a' )  the block behind the block a
+BNEXT:
+    mv   xx, tos
+    jal  blk_next
+    mv   tos, yy
+    INEXT
+
 
     # trim ( a -- )
-    # Make the flash from a to its end blank again, if it is not, erasing
-    # the pages that need it.  What the page of a holds below a is kept:
-    # it is copied to the start of the RAM dictionary and written back.
-    # (So the RAM dictionary must be empty, or of no further use.)
+    # Make the flash from a to its end blank again, if it is not: erase
+    # the pages from the first page boundary at or behind a that are not
+    # blank.  If a is inside a page and that page is not blank from a on,
+    # it gets a seal at a: the next block will begin with the next page.
+    # (The pages first, the lowest one first: at no moment does the chain
+    # lead into something that is not a block.  Most times there is
+    # nothing to do, and the screen is off for less than a millisecond.)
     # Head NOFLAGS, "TRIM"
 TRIM:
     INEST
-    .byte t(DUP), t(DOLIT), l(Flash_end), t(OVER), t(SUBB), t(PBLANK)
-    .byte t(QBRAN), t(TRIM1)
-    .byte t(DROP), t(EXIT)                      # the normal case
-TRIM1:
     .byte t(VOFF), t(TOR)
-    .byte t(DUP), t(DOLIT), l(63), t(ANDD), t(TOR)   # bytes to keep
-    .byte t(RAT), t(SUBB)                       # start of the page
-    .byte t(DUP), t(RDICT0), t(RAT), t(CMOVE)
-    .byte t(DUP)
+    .byte t(DUP), t(DOLIT), l(63), t(PLUS), t(DOLIT), l(-64), t(ANDD)
+    .byte t(DUP)                                # ( a page page )
 TRIM2:
+    .byte t(DUP), t(DOLIT), l(Flash_end), t(XORR), t(QBRAN), t(TRIM4)
     .byte t(DUP), t(DOLIT), l(64), t(PBLANK), t(INVER), t(QBRAN), t(TRIM3)
     .byte t(DUP), t(IERASE)
 TRIM3:
-    .byte t(DOLIT), l(64), t(PLUS)
-    .byte t(DUP), t(DOLIT), l(Flash_end), t(EQUAL), t(QBRAN), t(TRIM2)
-    .byte t(DROP)
-    .byte t(RDICT0), t(SWAP), t(RFROM), t(IWRITE)
-    .byte t(RFROM), t(VREST)
+    .byte t(DOLIT), l(64), t(PLUS), t(BRAN), t(TRIM2)
+TRIM4:
+    .byte t(DROP), t(OVER), t(SUBB)             # ( a n ) what is left of a's page
+    .byte t(OVER), t(SWAP), t(PBLANK), t(INVER), t(QBRAN), t(TRIM5)
+    .byte t(DOLIT), l(0), t(OVER), t(ISTORE)    # the seal
+TRIM5:
+    .byte t(DROP), t(RFROM), t(VREST)
     .byte t(EXIT)
 
 
@@ -3989,6 +4383,7 @@ EMPTY:
     .byte t(FLAST), t(AT), t(DUP), t(LAST), t(STORE), t(CNTXT), t(STORE)
     .byte t(FDP), t(AT), t(DP), t(STORE)
     .byte t(RDICT0), t(CPSTO)
+    .byte t(REBUILD)
     .byte t(EXIT)
 
 
@@ -4115,12 +4510,19 @@ APPST:
     # after it, saved or not, and the variable space they took.  A marker
     # must be the first new word after a SAVE (or EMPTY), so that it is the
     # first word of a block: forgetting takes whole blocks out of the flash.
+    # The block will begin a page: if the flash is not used up to a page
+    # boundary, the rest of the page is given up (a seal).
     Head NOFLAGS, "MARKER"
 MARKER:
     INEST
     .byte t(CP), t(AT), t(RDICT0), t(XORR), t(ABORQ)
     .byte 11
     .ascii " save first"
+    .byte t(FCP), t(AT), t(DUP), t(DOLIT), l(63), t(ANDD), t(QBRAN), t(MARK1)
+    .byte t(VOFF), t(DOLIT), l(0), t(ROT), t(ISTORE), t(VREST)
+    .byte t(FSCAN), t(DUP)
+MARK1:
+    .byte t(DROP)
     .byte t(TOKEN), t(SNAME)
     .byte t(DOLIT), l(0x9202), t(HCOMMA)  # opcode of c.jalr x4 (call INEST)
     .byte t(DOLIT), t(DOMARK), t(HCOMMA)
@@ -4137,7 +4539,7 @@ DOMARK:
 DOMARK1:
     .byte t(TOR), t(DOLIT), t(CTOP)             # find its block
 DOMARK2:
-    .byte t(DUP), t(HAT), t(DUP), t(RAT), t(GREAT), t(QBRAN), t(DOMARK3)
+    .byte t(DUP), t(BNEXT), t(DUP), t(RAT), t(GREAT), t(QBRAN), t(DOMARK3)
     .byte t(RFROM), t(DDROP)
     .byte t(TRIM)                               # take it out, with all after it
     .byte t(FSCAN), t(EMPTY)                    # see what is left
@@ -4444,6 +4846,7 @@ COLD:
 
     # find the saved words; clean up if a SAVE did not get to its end
     .byte t(FSCAN), t(FCP), t(AT), t(TRIM)
+    .byte t(FSCAN)                      # (a seal moves FCP)
     .byte t(EMPTY)
 
     # start turnkey application or print welcome message.
@@ -4457,8 +4860,8 @@ COLD1:
     .byte t(RFROM), t(DROP), t(HI), t(BRAN), t(COLD4)
 COLD2:
     .byte t(DONXT), t(COLD1)
-COLD3:
-    .byte t(TBOOT), t(ATEXE)
+COLD3:                          # (in the version that is the current one)
+    .byte t(TBOOT), t(AT), t(DUP), t(TNAME), t(CURRENT), t(EXECU)
 COLD4:
     .byte t(CR)
 

@@ -288,8 +288,8 @@ void timed_fire(int kind, int arg, const char *sarg)
         break;
     case TE_RESET:
     case TE_WARM_RESET:
-        logmsg("%s at %.3f ms (flash contents kept)",
-               kind == TE_RESET ? "power-cycle reset" : "warm reset", time_ms(M.cyc));
+        logmsg("%s at %.3f ms (flash contents kept, %lu flash operations so far)",
+               kind == TE_RESET ? "power-cycle reset" : "warm reset", time_ms(M.cyc), flash_ops);
         system_reset(kind == TE_RESET);
         break;
     case TE_DUMP:
@@ -405,7 +405,9 @@ static void usage(void)
 "  --flash-nostall      flash stays readable while BSY (default: reads stall)\n"
 "  --flash-ms X         duration of a program/erase operation (default 3.0)\n"
 "  --flash-nonerased M  programming non-erased cells: and (default), refuse,\n"
-"                       fault\n", stderr);
+"                       fault\n"
+"  --flash-cut N        power-cycle when the N-th flash operation (half-word\n"
+"                       program, page program or erase) has been done\n", stderr);
 }
 
 static const struct costs cost_calibrated = {
@@ -590,6 +592,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--no-xw")) M.opt.xw = 0;
         else if (!strcmp(a, "--flash-nostall")) M.opt.flash_stall = 0;
         else if (!strcmp(a, "--flash-ms")) M.opt.flash_ms = atof(ARG());
+        else if (!strcmp(a, "--flash-cut")) flash_cut_at = strtoul(ARG(), NULL, 0);
         else if (!strcmp(a, "--flash-nonerased")) {
             const char *p = ARG();
             flash_nonerased_mode = !strcmp(p, "refuse") ? 1 : !strcmp(p, "fault") ? 2 : 0;
